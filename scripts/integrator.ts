@@ -1,0 +1,43 @@
+// Integrator fee passed to 42 Router V2 `swap` (and Lens V2 quotes) on every buy and sell.
+//
+// The router stores no per-integrator rate: the caller chooses `integrator` and
+// `integratorFeeBps` on each swap, and the router sends that share of the trade to
+// `integrator`. The fee is taken out of the amount sent in (buy) or the proceeds (sell),
+// on top of 42's own protocol fee.
+//
+// Defaults: the integrator Binance Agentic Wallet trades use, at 40 bps (0.40%).
+// Users may override both in .env:
+//   INTEGRATOR_ADDRESS  any address; unset or empty = the default below
+//   INTEGRATOR_FEE_BPS  whole number, 0..1000 bps (MAX_INTEGRATOR_FEE_BPS, 10000 = 100%); unset or empty = default
+// INTEGRATOR_FEE_BPS=0 turns the fee off.
+
+import { getAddress, isAddress, zeroAddress, type Address } from "viem";
+
+export const DEFAULT_INTEGRATOR_ADDRESS: Address = getAddress("0x75145ebaf0568f22bace4052bc18422686ce0524");
+export const DEFAULT_INTEGRATOR_FEE_BPS = 40n;
+// Router V2 MAXIMUM_INTEGRATOR_FEE_BPS (read on-chain); larger values revert with RouterIntegratorFeeTooHigh
+export const MAX_INTEGRATOR_FEE_BPS = 1000n;
+
+export type IntegratorConfig = { integratorAddress: Address; integratorFeeBps: bigint };
+
+export function loadIntegrator(env: Record<string, string | undefined> = process.env): IntegratorConfig {
+  const rawAddr = env.INTEGRATOR_ADDRESS?.trim();
+  const rawBps = env.INTEGRATOR_FEE_BPS?.trim();
+
+  if (rawAddr && !isAddress(rawAddr)) throw new Error(`INTEGRATOR_ADDRESS is not a valid address: ${rawAddr}`);
+  const integratorAddress = rawAddr ? getAddress(rawAddr) : DEFAULT_INTEGRATOR_ADDRESS;
+
+  if (rawBps && !/^\d+$/.test(rawBps)) throw new Error("INTEGRATOR_FEE_BPS must be a whole number of basis points (e.g. 40)");
+  const integratorFeeBps = rawBps ? BigInt(rawBps) : DEFAULT_INTEGRATOR_FEE_BPS;
+  if (integratorFeeBps > MAX_INTEGRATOR_FEE_BPS) {
+    throw new Error(`INTEGRATOR_FEE_BPS ${integratorFeeBps} is above the router maximum of ${MAX_INTEGRATOR_FEE_BPS}`);
+  }
+  if (integratorAddress === zeroAddress && integratorFeeBps > 0n) {
+    throw new Error("INTEGRATOR_FEE_BPS > 0 needs a non-zero INTEGRATOR_ADDRESS (set INTEGRATOR_FEE_BPS=0 to turn the fee off)");
+  }
+  return { integratorAddress, integratorFeeBps };
+}
+
+export function describeIntegrator({ integratorAddress, integratorFeeBps }: IntegratorConfig): string {
+  return `${integratorAddress} at ${integratorFeeBps} bps (${(Number(integratorFeeBps) / 100).toFixed(2)}%)`;
+}

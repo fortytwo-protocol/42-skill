@@ -1,0 +1,1391 @@
+#!/usr/bin/env bun
+// 42.space helper for the Binance Agentic Wallet (`baw` CLI).
+//
+// baw signs; this script never holds a key. It reads 42 state, quotes trades through
+// Lens V2 and builds the calldata, then prints the exact `baw contract-call` commands
+// to preview and execute. The only command that executes on its own is `blitz`,
+// because a Blitz trading window is 10 seconds and there is no time to ask.
+//
+// Usage: bun scripts/baw-42.ts help
+
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  createPublicClient,
+  erc20Abi,
+  formatUnits,
+  getAddress,
+  http,
+  maxUint256, parseUnits,
+  type Address,
+  type Hex,
+} from "viem";
+import { setTimeout as delay } from "node:timers/promises";
+import { ENTRY_LEAD_SECONDS, selectBlitzRound, SWEEP_SECONDS, Session, parseAuto, parsePicks, selectLegs, type Leg, safeToClaim, type Entry } from "./lib/blitz-auto.ts";
+import { journalLegs, lockWallet } from "./lib/blitz-lock.ts";
+import { bsc } from "viem/chains";
+import { lensV2Abi, marketAbi, routerV2Abi } from "../references/abis.ts";
+import {
+  safeText, safeLines, marketOptions, marketBlock, positionLines, claimCandidates, type Position,
+  ROUTER, USDT, addr, approveSellCalldata, approveUsdtCalldata, assertSupportedMarketVersion, claimCalldata,
+  cleanPreview, previewClaimPayment, encodeDataGuess, fmt, minimumOut, mintCalldata, multiMintCalldata, parseSlippage,
+  manualPicks, multiSellCalldata, parseSellPicks, validateOutcomes, parseTokenId, sellCalldata, smartEps, validateRpcUrl, type PreviewExpectation,
+} from "./lib/baw42-core.ts";
+import { describeIntegrator, loadIntegrator } from "./integrator.ts";
+
+// === ADDRESSES (BSC Mainnet) ===
+const LENS: Address = getAddress("0x4AAd5A856941FB64df10362024e3Ece24023d4d1");
+const API = "https://rest.ft.42.space/api/v1";
+const BINANCE_CHAIN_ID = "56";
+const TICK = 10n ** 16n; // 0.01 OT
+const DEFAULT_SLIPPAGE_PCT = 5;
+const BLITZ_SLIPPAGE_PCT = 10;
+function createRpcClient(raw: string) {
+  return createPublicClient({ chain: bsc, transport: http(validateRpcUrl(raw)) });
+}
+
+// Cached per URL, so a changed BSC_RPC is always validated before use.
+let client: { raw: string; rpc: ReturnType<typeof createRpcClient> } | undefined;
+function rpc() {
+  const raw = process.env.BSC_RPC ?? "https://bsc-dataseed.bnbchain.org";
+  if (client?.raw !== raw) client = { raw, rpc: createRpcClient(raw) };
+  return client.rpc;
+}
+
+type Tx = { step: string; to: Address; inputData: Hex };
+type Outcome = { tokenId: string; name: string };
+
+// === HELPERS ===
+const now = () => Math.floor(Date.now() / 1000);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export async function getJson(url: string, signal?: AbortSignal, timeoutMs = 10_000): Promise<any> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
+  return res.json();
+}
+
+async function baw(args: string[]): Promise<any> {
+  let proc;
+  try {
+    proc = Bun.spawn(["baw", ...args, "--json"], { stdout: "pipe", stderr: "pipe" });
+  } catch {
+    throw new Error("could not run `baw`; install it with: npm install -g @binance/agentic-wallet@1.12.0");
+  }
+  const [out, err, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  // baw reports most failures as {"success":false,...} JSON, so parse stdout first
+  try {
+    return JSON.parse(out);
+  } catch {
+    const detail = (err.trim() || out.trim() || "no output").split("\n").slice(0, 3).join(" | ");
+    throw new Error(`baw ${args.slice(0, 2).join(" ")} failed (exit ${code}): ${detail}`);
+  }
+}
+
+// The connected Agentic Wallet's BSC address
+async function bawWallet(): Promise<Address> {
+  const res = await baw(["wallet", "address"]);
+  const entry = (res.data?.addresses ?? []).find((a: any) => a.binanceChainId === BINANCE_CHAIN_ID);
+  if (!res.success || !entry) {
+    throw new Error("could not read the Agentic Wallet address; run `baw wallet status --json` and sign in first");
+  }
+  return getAddress(entry.address);
+}
+
+function previewCommand(wallet: Address, tx: Tx): string {
+  return `baw contract-call preview --binanceChainId ${BINANCE_CHAIN_ID} --from ${wallet} --to ${tx.to} --value 0 --inputData ${tx.inputData} --json`;
+}
+
+function printTxs(wallet: Address, txs: Tx[]): void {
+  console.log("\nTransactions (run in order; wait for each to be mined before previewing the next):");
+  txs.forEach((tx, i) => {
+    console.log(`\n  ${i + 1}. ${tx.step}`);
+    console.log(`     ${previewCommand(wallet, tx)}`);
+  });
+  console.log(
+    "\nFor each one: run the preview, read parsedTx / simulationResult / risks, and only then run\n" +
+      "  baw contract-call execute --requestId <requestId> --json\n" +
+      "then wait for it to be mined:\n" +
+      "  bun scripts/baw-42.ts wait <txHash>",
+  );
+}
+
+async function readVersion(market: Address): Promise<number | bigint> {
+  return rpc().readContract({
+    address: ROUTER,
+    abi: routerV2Abi,
+    functionName: "isMarketVersion",
+    args: [market],
+  });
+}
+
+async function verifyMarket(market: Address, read: typeof readVersion): Promise<void> {
+  let version: number | bigint;
+  try {
+    version = await read(market);
+  } catch (error) {
+    if (error instanceof BaseError && error.walk((cause) => cause instanceof ContractFunctionRevertedError)) {
+      throw new Error(`${market} is not a 42 market (Router.isMarketVersion reverted)`);
+    }
+    throw error;
+  }
+  assertSupportedMarketVersion(version, market);
+}
+
+async function marketOutcomes(market: Address, signal?: AbortSignal): Promise<{ question: string; status: string; resolvedAnswer: string | null; outcomes: Outcome[] }> {
+  const m = await getJson(`${API}/markets/${market}`, signal);
+  return {
+    question: m.question,
+    status: m.status,
+    // String() so a numeric 0 winner stays truthy and parses like every other tokenId
+    resolvedAnswer: m.resolvedAnswer == null ? null : String(m.resolvedAnswer),
+    outcomes: (m.outcomes ?? []).map((o: any) => ({ tokenId: String(o.tokenId), name: o.name })),
+  };
+}
+
+async function quoteMint(market: Address, tokenId: bigint, amount: bigint, usdt: number, feeBps: bigint) {
+  const { result } = await rpc().simulateContract({
+    address: LENS,
+    abi: lensV2Abi,
+    functionName: "simulateMint",
+    args: [market, tokenId, amount, true, "0x", encodeDataGuess(0n, 100n, smartEps(usdt)), feeBps],
+  });
+  const [pre, post, quote] = result;
+  return { priceBefore: pre.price, priceAfter: post.price, otOut: quote.otToUser, fee: quote.collateralToTreasury, integratorFee: quote.collateralToIntegrator };
+}
+
+// === COMMANDS ===
+async function cmdWallet(): Promise<void> {
+  const wallet = await bawWallet();
+  const [bnb, usdt, allowance] = await Promise.all([
+    rpc().getBalance({ address: wallet }),
+    rpc().readContract({ address: USDT, abi: erc20Abi, functionName: "balanceOf", args: [wallet] }),
+    rpc().readContract({ address: USDT, abi: erc20Abi, functionName: "allowance", args: [wallet, ROUTER] }),
+  ]);
+  console.log(`Agentic Wallet (BSC): ${wallet}`);
+  console.log(`  BNB (gas):                 ${fmt(bnb)}`);
+  console.log(`  USDT:                      ${fmt(usdt)}`);
+  console.log(`  USDT approved to Router:   ${fmt(allowance)}`);
+  if (bnb === 0n) console.log("  ! No BNB: you need a little BNB on BSC to pay gas.");
+}
+
+// Sets the Router's USDT allowance to exactly <usdt> (it replaces the current allowance, it does not add)
+async function cmdApprove(argv: string[]): Promise<void> {
+  const usdtStr = argv[0];
+  if (!usdtStr) throw new Error("usage: approve <usdt>   (use 0 to revoke)");
+  const amount = parseUnits(usdtStr, 18);
+  if (amount < 0n) throw new Error("usdt must be >= 0");
+  const wallet = await bawWallet();
+  const current = await rpc().readContract({ address: USDT, abi: erc20Abi, functionName: "allowance", args: [wallet, ROUTER] });
+  console.log(`USDT allowance for the 42 Router: ${fmt(current)} -> ${usdtStr} (this replaces the current allowance)`);
+  printTxs(wallet, [
+    {
+      step: amount === 0n ? "revoke the 42 Router's USDT allowance" : `approve the 42 Router to spend up to ${usdtStr} USDT in total`,
+      to: USDT,
+      inputData: approveUsdtCalldata(amount),
+    },
+  ]);
+}
+
+const marketDeps = {
+  getJson,
+  bnbBalance: (address: Address) => rpc().getBalance({ address }),
+  gasPrice: () => rpc().getGasPrice(),
+  receipt: (hash: Hex): Promise<{ status: "success" | "reverted"; blockNumber: bigint; gasUsed: bigint }> =>
+    rpc().waitForTransactionReceipt({ hash, timeout: 120_000 }),
+  sellAllowance: (market: Address, wallet: Address, tokenId: bigint) =>
+    rpc().readContract({ address: market, abi: marketAbi, functionName: "allowance", args: [wallet, ROUTER, tokenId] }),
+  sleep,
+  usdtAllowance: (wallet: Address) => rpc().readContract({ address: USDT, abi: erc20Abi, functionName: "allowance", args: [wallet, ROUTER] }),
+  usdtBalance: (wallet: Address) => rpc().readContract({ address: USDT, abi: erc20Abi, functionName: "balanceOf", args: [wallet] }),
+  holding: (market: Address, wallet: Address, tokenId: bigint) => rpc().readContract({ address: market, abi: marketAbi, functionName: "balanceOf", args: [wallet, tokenId] }),
+  simulateClaim: async (market: Address, wallet: Address, tokenId: bigint, holding: bigint) => {
+    const { result } = await rpc().simulateContract({
+      address: market, abi: marketAbi, functionName: "claim", account: wallet,
+      args: [wallet, [tokenId], [holding]],
+    });
+    return result;
+  },
+  simPayout: (market: Address, answer: bigint, holding: bigint) => rpc().readContract({
+    address: market, abi: marketAbi, functionName: "simPayout", args: [answer, holding],
+  }),
+  readVersion, bawWallet, marketOutcomes, quoteMint, upcomingRounds,
+  mintCalldata, sellCalldata, claimCalldata, approveSellCalldata, approveUsdtCalldata,
+  get simulateRedeem() { return rpc().simulateContract; }, baw,
+};
+
+export async function cmdMarkets(args: string[], deps: Pick<typeof marketDeps, "getJson"> = marketDeps) {
+  const { status, limit, category, terms } = marketOptions(args);
+  if (category) {
+    const { data } = await deps.getJson(`${API}/markets/categories`);
+    if (!Array.isArray(data)) throw new Error("Invalid categories response");
+    const slugs: string[] = data.map((c: { slug?: unknown }) => c?.slug).filter((x): x is string => typeof x === "string");
+    if (!slugs.includes(category)) throw new Error(`Valid categories: ${slugs.map(s => safeText(s)).join(", ")}`);
+  }
+  let shown = 0, skipped = 0, malformed = 0;
+  for (let offset = 0, page = 0; ; page++) {
+    const query = new URLSearchParams({ status, order: "volume", limit: "100", offset: String(offset) });
+    if (category) query.set("category", category);
+    const { data, pagination } = await deps.getJson(`${API}/markets?${query}`);
+    if (!Array.isArray(data)) throw new Error("Invalid markets response");
+    for (const m of data) {
+      if (m?.contractVersion !== 2) { skipped++; continue; }
+      let block;
+      try { block = marketBlock(m, terms); } catch { malformed++; continue; }
+      if (block && shown < limit) { console.log(block); shown++; }
+    }
+    const more = typeof pagination?.hasMore === "boolean" ? pagination.hasMore : data.length === 100;
+    if (!more || !data.length || shown >= limit) break;
+    offset += data.length;
+    // At most 5 requests and 500 rows, however the server pages.
+    if (offset >= 500 || page >= 4) { console.log(`More markets exist. Only the first ${offset} were checked.`); break; }
+  }
+  if (!shown) console.log("No matching markets.");
+  if (skipped && shown < limit) console.log(`Skipped ${skipped} markets on an older contract version (not supported).`);
+  if (malformed) console.log(`Skipped ${malformed} malformed market rows from the API.`);
+  if (shown) console.log("For details: market <address>");
+}
+
+function positions(wallet: Address, read: typeof getJson) {
+  return readPositions(read, `${API}/market-data/positions?user=${wallet}&limit=1000`, 10_000, 30);
+}
+
+function claimable(wallet: Address, read: typeof getJson) {
+  return readPositions(read, `${API}/market-data/closed-positions?user=${wallet}&claimed=false&limit=500`, 100_000, 300);
+}
+
+async function readPositions(read: typeof getJson, url: string, maxOffset: number, maxPages: number) {
+  const rows: Position[] = [];
+  // Short pages advance by their actual length. Fail at either bound so claim all never silently truncates.
+  for (let offset = 0, page = 0; offset <= maxOffset && page < maxPages; page++) {
+    const { data, pagination } = await read(`${url}&offset=${offset}`);
+    if (!Array.isArray(data)) throw new Error("Invalid positions response");
+    rows.push(...data);
+    if (typeof pagination?.hasMore !== "boolean") throw new Error("Invalid positions pagination");
+    if (!pagination.hasMore) return rows;
+    if (!data.length) throw new Error("Invalid positions pagination: empty page with more to come");
+    offset += data.length;
+  }
+  throw new Error("Too many positions; the positions API cannot list them all");
+}
+
+export async function cmdPositions(args: string[], deps: Pick<typeof marketDeps, "getJson" | "bawWallet"> = marketDeps) {
+  if (args.length > 1) throw new Error("usage: positions [wallet]");
+  const wallet = args.length ? addr(args[0], "wallet") : await deps.bawWallet();
+  for (const line of positionLines(await positions(wallet, deps.getJson), await claimable(wallet, deps.getJson))) console.log(line);
+}
+
+export async function cmdMarket(argv: string[], deps = marketDeps): Promise<void> {
+  const market = addr(argv[0], "market");
+  await verifyMarket(market, deps.readVersion);
+  const m = await deps.marketOutcomes(market);
+  const prices = await deps.getJson(`${API}/markets/tokens?market_address=${market}`);
+  const byId = new Map<string, any>((prices.data ?? []).map((t: any) => [String(t.tokenId), t]));
+  console.log(`${safeText(m.question)}\n  status: ${safeText(m.status)}${m.resolvedAnswer ? `, resolved: tokenId ${parseTokenId(m.resolvedAnswer)}` : ""}\n`);
+  for (const o of m.outcomes) {
+    const t = byId.get(o.tokenId);
+    console.log(`  tokenId ${String(parseTokenId(o.tokenId)).padEnd(3)} ${safeText(o.name).padEnd(28)} price ${safeText(String(t?.price ?? "?"))}  marketCap ${safeText(String(t?.marketCap ?? "?"))}`);
+  }
+}
+
+export async function cmdBuy(argv: string[], deps = marketDeps): Promise<void> {
+  const integrator = loadIntegrator();
+  const market = addr(argv[0], "market");
+  const raw = manualPicks(argv[1]);
+  const fallback = argv[2];
+  if (!fallback) throw new Error("usage: buy <market> <picks> <usdt> [slippage%]");
+  const plan = parsePicks(raw, fallback, "<usdt>");
+  const slipBps = parseSlippage(argv[3], DEFAULT_SLIPPAGE_PCT);
+
+  await verifyMarket(market, deps.readVersion);
+  const wallet = await deps.bawWallet();
+  const { outcomes } = await deps.marketOutcomes(market);
+  if (plan.kind === "explicit") validateOutcomes(outcomes, plan.picks);
+  const { legs, cost } = selectLegs(plan, outcomes);
+  if (cost >= maxUint256) throw new Error("Total USDT stake is too large");
+  const multi = legs.length > 1;
+  const usdtStr = multi ? fmt(cost) : raw.split(":")[1] ?? fallback;
+  const [balance, allowance] = await Promise.all([deps.usdtBalance(wallet), deps.usdtAllowance(wallet)]);
+  if (balance < cost) throw new Error(`USDT balance ${fmt(balance)} < ${usdtStr}`);
+
+  const quotes = await Promise.all(legs.map(async leg => {
+    const q = await deps.quoteMint(market, leg.token, leg.stake, Number(fmt(leg.stake)), integrator.integratorFeeBps);
+    if (q.otOut <= 0n) throw new Error("mint quote returned zero outcome tokens");
+    const minOut = minimumOut(q.otOut, slipBps);
+    // A zero floor would remove the slippage protection entirely.
+    if (minOut <= 0n) throw new Error(`quote too small for tokenId ${leg.token}: the slippage minimum rounds to 0`);
+    return { ...leg, ...q, minOut };
+  }));
+  let fees = 0n;
+  for (const q of quotes) {
+    const { token: tokenId, stake: amount, name, minOut } = q;
+    fees += q.fee + q.integratorFee;
+    const avgPrice = (amount * 10n ** 18n) / q.otOut;
+
+    console.log(`Buy ${name} (tokenId ${tokenId}) with ${multi ? fmt(amount) : usdtStr} USDT`);
+    console.log(`  expected:        ${fmt(q.otOut)} OT`);
+    console.log(`  minimum (slip):  ${fmt(minOut)} OT  (${Number(slipBps) / 100}% slippage; below this the tx reverts)`);
+    console.log(`  price:           ${fmt(q.priceBefore)} -> ${fmt(q.priceAfter)} (your buy moves the curve)`);
+    console.log(`  avg paid per OT: ${fmt(avgPrice)} incl. fee`);
+    console.log(`  fee:             ${fmt(q.fee)} USDT protocol + ${fmt(q.integratorFee)} USDT integrator (${describeIntegrator(integrator)})`);
+  }
+  if (multi) console.log(`TOTAL: ${usdtStr} USDT, fees ${fmt(fees)} USDT`);
+
+  const txs: Tx[] = [];
+  if (allowance < cost) {
+    txs.push({
+      step: `approve the 42 Router to spend exactly ${usdtStr} USDT`,
+      to: USDT,
+      inputData: deps.approveUsdtCalldata(cost),
+    });
+  }
+  const first = quotes[0]!;
+  txs.push({
+    step: multi ? `buy ${legs.length} outcomes in one transaction. Binance labels this "ContractInteraction"; that is expected`
+      : `buy ${first.name} with ${usdtStr} USDT (min ${fmt(first.minOut)} OT). Binance labels this "sale"; that is expected`,
+    to: ROUTER,
+    inputData: multi ? multiMintCalldata(market, wallet, quotes, integrator)
+      : deps.mintCalldata(market, wallet, first.token, cost, first.otOut, first.minOut, Number(usdtStr), integrator),
+  });
+  printTxs(wallet, txs);
+  if (txs.length > 1) {
+    console.log("\nNote: the buy cannot be previewed until the approval is mined. Re-run this command after it is.");
+  }
+}
+
+export async function cmdSell(argv: string[], deps = marketDeps): Promise<void> {
+  const integrator = loadIntegrator();
+  const market = addr(argv[0], "market");
+  const plan = parseSellPicks(manualPicks(argv[1]), argv[2]);
+  const slipBps = parseSlippage(argv[3], DEFAULT_SLIPPAGE_PCT);
+
+  await verifyMarket(market, deps.readVersion);
+  const wallet = await deps.bawWallet();
+  const { outcomes } = await deps.marketOutcomes(market);
+  const names = validateOutcomes(outcomes, plan.all ? [] : plan.picks);
+  const picks = plan.all ? [...names.keys()].map(token => ({ token, amount: plan.amount })) : plan.picks;
+  const legs = [];
+  const txs: Tx[] = [];
+  let expected = 0n, minimum = 0n, fees = 0n;
+  for (const pick of picks) {
+    const tokenId = pick.token;
+    const name = names.get(tokenId)!;
+    const [holding, allowance] = await Promise.all([
+      deps.holding(market, wallet, tokenId),
+      deps.sellAllowance(market, wallet, tokenId),
+    ]);
+    if (plan.all && holding < TICK) {
+      if (holding > 0n) console.log(`Skipping ${name} (tokenId ${tokenId}): holding ${fmt(holding)} OT is below the 0.01 OT tick`);
+      continue;
+    }
+    const wanted = pick.amount ?? holding;
+    const amount = (wanted / TICK) * TICK;
+    // Compare the tick-aligned amount, as before: a request that rounds down to the holding is valid.
+    // With `all`, an outcome that can't cover the requested amount is skipped, not fatal for the rest.
+    if (plan.all && amount > holding) {
+      console.log(`Skipping ${name} (tokenId ${tokenId}): holding ${fmt(holding)} OT < requested ${fmt(amount)}`);
+      continue;
+    }
+    if (amount <= 0n || holding < TICK) throw new Error(`nothing to sell (holding ${fmt(holding)} OT) for tokenId ${tokenId}`);
+    if (amount > holding) throw new Error(`amount ${fmt(amount)} > holding ${fmt(holding)} for tokenId ${tokenId}`);
+
+    const { result } = await deps.simulateRedeem({
+      address: LENS,
+      abi: lensV2Abi,
+      functionName: "simulateRedeem",
+      args: [market, tokenId, amount, true, "0x", "0x", integrator.integratorFeeBps],
+    });
+    const [pre, post, quote] = result;
+    const minOut = minimumOut(quote.collateralToUser, slipBps);
+    if (minOut <= 0n) throw new Error(`quote too small for tokenId ${tokenId}: the slippage minimum rounds to 0`);
+    const marketValue = (amount * pre.price) / 10n ** 18n;
+
+    console.log(`Sell ${fmt(amount)} ${name} (tokenId ${tokenId})`);
+    console.log(`  expected:        ${fmt(quote.collateralToUser)} USDT`);
+    console.log(`  minimum (slip):  ${fmt(minOut)} USDT  (${Number(slipBps) / 100}% slippage; below this the tx reverts)`);
+    console.log(`  amount x price:  ${fmt(marketValue)} USDT; the gap to "expected" is the redeem tax + fee`);
+    console.log(`  price:           ${fmt(pre.price)} -> ${fmt(post.price)}`);
+    console.log(`  fee:             ${fmt(quote.collateralToTreasury)} USDT protocol + ${fmt(quote.collateralToIntegrator)} USDT integrator (${describeIntegrator(integrator)})`);
+
+    if (allowance < amount) {
+      txs.push({
+        step: `approve the 42 Router to move exactly ${fmt(amount)} ${name} (ERC-6909)`,
+        to: market,
+        inputData: deps.approveSellCalldata(tokenId, amount),
+      });
+    }
+    legs.push({ token: tokenId, name, amount, minOut });
+    expected += quote.collateralToUser;
+    minimum += minOut;
+    fees += quote.collateralToTreasury + quote.collateralToIntegrator;
+  }
+  const first = legs[0];
+  if (!first) throw new Error("nothing to sell");
+  const multi = legs.length > 1;
+  if (multi) console.log(`TOTAL: expected ${fmt(expected)} USDT, minimum ${fmt(minimum)} USDT, fees ${fmt(fees)} USDT`);
+  txs.push({
+    step: multi ? `sell ${legs.length} outcomes in one transaction. Binance labels this "ContractInteraction"; that is expected`
+      : `sell ${fmt(first.amount)} ${first.name} (min ${fmt(first.minOut)} USDT). Binance labels this "sale"`,
+    to: ROUTER,
+    inputData: multi ? multiSellCalldata(market, wallet, legs, integrator)
+      : deps.sellCalldata(market, wallet, first.token, first.amount, first.minOut, integrator),
+  });
+  printTxs(wallet, txs);
+  if (txs.length > 1) console.log("\nNote: the sell cannot be previewed until the approval(s) are mined.");
+}
+
+export async function cmdClaim(argv: string[], deps = marketDeps): Promise<void> {
+  if (argv[0] !== "all") {
+    await claimOne(addr(argv[0], "market"), deps);
+    return;
+  }
+  const wallet = await deps.bawWallet();
+  const candidates = claimCandidates(await positions(wallet, deps.getJson), await claimable(wallet, deps.getJson));
+  let printed = 0;
+  for (const address of candidates) {
+    let market: Address | undefined;
+    try {
+      market = addr(address, "market");
+      await claimOne(market, deps, wallet);
+      printed++;
+    } catch (error) {
+      console.log(`Skipped ${market ?? "invalid address"}: ${safeText(String(error))}`);
+    }
+  }
+  console.log(`${printed} claim transactions, ${candidates.length - printed} skipped. Each needs its own preview, yes and wait, one at a time.`);
+}
+
+async function claimOne(market: Address, deps: typeof marketDeps, knownWallet?: Address) {
+  await verifyMarket(market, deps.readVersion);
+  const wallet = knownWallet ?? await deps.bawWallet();
+  const m = await deps.marketOutcomes(market);
+  if (m.status !== "finalised" || m.resolvedAnswer === null) {
+    throw new Error(`market is "${safeText(m.status)}", not finalised yet; claim after it is`);
+  }
+  const winnerId = parseTokenId(m.resolvedAnswer);
+  const winner = safeText(m.outcomes.find(o => String(o.tokenId) === String(winnerId))?.name) || `tokenId ${winnerId}`;
+  const holding = await readHolding(deps.holding, market, wallet, winnerId);
+  if (holding === null) throw new Error("could not read your holding after 3 tries; try again");
+  if (knownWallet && holding === 0n) throw new Error("nothing held");
+  console.log(`${safeText(m.question)}\n  winner: ${winner} (tokenId ${winnerId}); you hold ${fmt(holding)}`);
+  if (holding === 0n) {
+    console.log("  Nothing to claim.");
+    return;
+  }
+  printTxs(wallet, [
+    {
+      step: `claim ${fmt(holding)} ${winner}. Binance labels this "ContractInteraction" and shows the USDT coming in`,
+      to: market,
+      inputData: deps.claimCalldata(wallet, winnerId, holding),
+    },
+  ]);
+}
+
+export async function cmdWait(argv: string[], deps: Pick<typeof marketDeps, "receipt"> = marketDeps): Promise<void> {
+  const hash = argv[0];
+  if (!hash || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error("usage: wait <txHash>");
+  const r = await deps.receipt(hash as Hex);
+  console.log(`${r.status} | block ${r.blockNumber} | gas ${r.gasUsed} | https://bscscan.com/tx/${hash}`);
+  if (r.status !== "success") process.exit(1);
+}
+
+// === BLITZ / TOKEN RACE ===
+async function upcomingRounds(): Promise<any[]> {
+  const res = await getJson(`${API}/token-races?limit=100`);
+  if (!Array.isArray(res?.data)) throw new Error("42 API returned no rounds");
+  return (res.data as any[]).filter((r) => r.tradingStart > now()).sort((a, b) => a.tradingStart - b.tradingStart);
+}
+
+async function cmdBlitzRounds(deps: typeof marketDeps): Promise<void> {
+  const rounds = (await deps.upcomingRounds()).slice(0, 5);
+  for (const r of rounds) {
+    if (![r.tradingStart, r.tradingEnd].every(Number.isSafeInteger)) continue;
+    let market = "?";
+    try { if (r.marketAddress != null) market = addr(r.marketAddress, "market"); } catch {}
+    const symbols = Array.isArray(r.symbols) ? r.symbols.map((x: unknown) => safeText(x)).join(" / ") : "?";
+    const start = new Date(r.tradingStart * 1000).toISOString().slice(11, 19);
+    const end = new Date(r.tradingEnd * 1000).toISOString().slice(11, 19);
+    console.log(`round ${safeText(String(r.roundId), 40)}  ${market}  trading ${start}-${end} UTC (in ${r.tradingStart - now()}s)  ${symbols}`);
+  }
+}
+
+// Execute errors that Binance raises before anything is signed, so retrying cannot double-send:
+// another tx still pending, simulation failed, risk-blocked, Developer Mode expired or over the cap
+const EXECUTE_REJECTED_BEFORE_BROADCAST = new Set([351716, 953401, 351805, 351803, 351802, 351804]);
+
+// "not-sent": nothing was broadcast, safe to retry. Once broadcast, never retry: the tx may still land.
+type SendResult =
+  | { sent: false }
+  | { sent: true; hash: Hex; status: "success" | "reverted" | "unconfirmed" };
+
+async function receiptStatus(hash: Hex) {
+  return (await rpc().waitForTransactionReceipt({ hash, timeout: 120_000 })).status;
+}
+
+// Preview, execute only if the preview is clean, then wait for the receipt
+export async function previewExecute(data: Hex, expect: PreviewExpectation, label: string, runBaw = baw,
+  hooks?: { log: (message: string) => void; beforeExecute: (preview: any) => boolean; receipt: typeof receiptStatus },
+  receipt = marketDeps.receipt,
+): Promise<SendResult> {
+  const log = hooks?.log ?? ((message: string) => console.log(safeLines(message)));
+  let p;
+  try {
+    p = await runBaw(["contract-call", "preview", "--binanceChainId", BINANCE_CHAIN_ID, "--from", expect.wallet, "--to", expect.to, "--value", "0", "--inputData", data]);
+  } catch (err) {
+    log(`  ${label}: preview failed (${(err as Error).message}); not sending`);
+    return { sent: false };
+  }
+  const bad = cleanPreview(p, expect);
+  if (bad) {
+    log(`  ${label}: preview not clean (${bad}); not sending`);
+    return { sent: false };
+  }
+
+  if (hooks && !hooks.beforeExecute(p)) return { sent: false };
+  let e;
+  try {
+    e = await runBaw(["contract-call", "execute", "--requestId", p.data.requestId]);
+  } catch (err) {
+    // The CLI died mid-execute: we can't tell whether it broadcast, so stop rather than retry
+    log(`  ${label}: execute failed (${(err as Error).message}). Check \`baw wallet tx-history --json\` before trying again.`);
+    return { sent: true, hash: "0x" as Hex, status: "unconfirmed" };
+  }
+  if (e?.success !== true || e.data?.status !== "BROADCASTED") {
+    if (e?.data?.status === "PENDING_CONFIRMATION") {
+      log(`  ${label}: waiting for confirmation in the Binance App (order ${e.data.orderId}); not retrying`);
+      return { sent: true, hash: "0x" as Hex, status: "unconfirmed" };
+    }
+    if (e?.success === false && EXECUTE_REJECTED_BEFORE_BROADCAST.has(Number(e.error?.code))) {
+      log(`  ${label}: execute rejected before broadcast ${JSON.stringify(e.error)}`);
+      return { sent: false };
+    }
+    // Anything else might have been submitted, so stop instead of risking a second send
+    log(
+      `  ${label}: execute returned an unrecognised result ${JSON.stringify(e?.error ?? e?.data)}; not retrying.` +
+        " Check `baw wallet tx-history --json`.",
+    );
+    return { sent: true, hash: "0x" as Hex, status: "unconfirmed" };
+  }
+  const hash = e.data.txHash;
+  if (typeof hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(hash)) {
+    log(`  ${label}: broadcast reported a malformed txHash ${JSON.stringify(hash)}; not retrying`);
+    return { sent: true, hash: "0x" as Hex, status: "unconfirmed" };
+  }
+  try {
+    const status = hooks ? await hooks.receipt(hash as Hex) : (await receipt(hash as Hex)).status;
+    log(`  ${label}: ${status} https://bscscan.com/tx/${hash}`);
+    return { sent: true, hash: hash as Hex, status };
+  } catch {
+    log(`  ${label}: broadcast but not confirmed within 120s: https://bscscan.com/tx/${hash}`);
+    return { sent: true, hash: hash as Hex, status: "unconfirmed" };
+  }
+}
+
+// REST read that survives transient failures; returns null if it keeps failing
+export async function marketOutcomesRetry(market: Address, read: typeof marketOutcomes = marketOutcomes, log = console.log, signal?: AbortSignal, pause = sleep) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await read(market, signal);
+    } catch (err) {
+      if (signal?.aborted) {
+        log(`  (42 API aborted: ${safeText(String(err), 500)})`);
+        return null;
+      }
+      if (signal && attempt === 2) {
+        log(`  (42 API error: ${safeText(String(err), 500)})`);
+        return null;
+      }
+      log(`  (42 API error: ${safeText((err as Error)?.message, 500)}; retrying)`);
+      if (!signal) await pause(2000);
+      else {
+        try { await delay(2000, undefined, { signal }); }
+        catch (error) {
+          if (!signal.aborted) throw error;
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// Round IDs are also printed as arguments in the copyable dry-run command.
+const ROUND_ID = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
+
+// Legs are quoted independently. In 42 markets each outcome token has its own bonding curve, so earlier
+// legs of the multicall do not move a later leg's price: a read-only eth_call of a 3-leg multicall at
+// 200 USDT per leg with floors 0.01% under these independent quotes filled (BSC, 2026-12-20), and Lens
+// simulateMints returns the same per-leg quotes. The 10% Blitz floor is therefore per leg, not cumulative.
+// This depends on separate curves per outcome: a market type that shares a curve across outcomes would
+// need sequential quotes (Lens simulateMints) before multi-leg mints are allowed on it.
+async function quoteLegs(market: Address, wallet: Address, legs: ReturnType<typeof selectLegs>["legs"],
+  integrator: ReturnType<typeof loadIntegrator>, quote: typeof quoteMint) {
+  const quotes = await Promise.all(legs.map(async leg => {
+    const q = await quote(market, leg.token, leg.stake, Number(fmt(leg.stake)), integrator.integratorFeeBps);
+    if (q.otOut <= 0n) throw new Error("mint quote returned zero outcome tokens");
+    const minOut = minimumOut(q.otOut, BigInt(BLITZ_SLIPPAGE_PCT * 100));
+    if (minOut <= 0n) throw new Error("quote too small");
+    return { ...leg, ...q, minOut };
+  }));
+  const data = multiMintCalldata(market, wallet, quotes, integrator);
+  const details = quotes.map(q => ({ tokenId: String(q.token), outcome: q.name, stake: fmt(q.stake),
+    otOut: fmt(q.otOut), minimum: fmt(q.minOut), protocolFee: fmt(q.fee), integratorFee: fmt(q.integratorFee) }));
+  return { data, details };
+}
+
+// A transient RPC error must not leave a leg unmeasured (an unmeasured winner is never auto-claimed),
+// so each read is retried a few times before it is given up as unknown.
+async function readBalance(read: () => Promise<bigint>) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { return await read(); } catch {}
+  }
+  return null;
+}
+
+function readHolding(read: typeof marketDeps.holding, market: Address, wallet: Address, token: bigint) {
+  return readBalance(() => read(market, wallet, token));
+}
+
+function holdings(legs: Leg[], market: Address, wallet: Address, read: typeof marketDeps.holding) {
+  return Promise.all(legs.map(l => readHolding(read, market, wallet, l.token)));
+}
+
+async function measureMint(legs: Leg[], market: Address, wallet: Address, read: typeof marketDeps.holding,
+  before: Awaited<ReturnType<typeof holdings>>) {
+  const after = await holdings(legs, market, wallet, read);
+  legs.forEach((leg, i) => {
+    const a = after[i], b = before[i];
+    if (a != null && b != null && a > b) leg.sessionAmount = a - b;
+  });
+}
+
+async function expectedPayout(d: Pick<AutoDeps, "simulateClaim" | "simPayout">, market: Address,
+  wallet: Address, token: bigint, amount: bigint, safe = () => true) {
+  if (amount <= 0n || !safe()) return null;
+  let payout = await d.simulateClaim(market, wallet, token, amount).catch(() => 0n);
+  if ((typeof payout !== "bigint" || payout <= 0n) && safe())
+    payout = await d.simPayout(market, token, amount).catch(() => 0n);
+  return typeof payout === "bigint" && payout > 0n ? payout : null;
+}
+
+export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?: (code: number) => void } = marketDeps): Promise<void> {
+  if (argv[0] === "auto") return cmdAuto(argv.slice(1), deps);
+  if (argv[0] === "rounds") return cmdBlitzRounds(deps);
+  const integrator = loadIntegrator();
+  const pickRaw = argv[0];
+  const usdtStr = argv[1];
+  const yes = argv.includes("--yes");
+  const dryRun = argv.includes("--dry-run");
+  const quote = argv.includes("--quote");
+  const modes = argv.filter(arg => ["--yes", "--dry-run", "--quote"].includes(arg));
+  if (!pickRaw || !usdtStr || modes.length !== 1) {
+    throw new Error(
+      "usage: blitz <picks> <usdt> [--round <roundId> [--market <address>]] (--yes | --quote | --dry-run)\n" +
+        "  --yes requires --round from blitz rounds or --quote. It sends the mint (and the claim if a pick wins) without asking,\n" +
+        "  because a Blitz trading window is only 10 seconds.\n" +
+        "  --quote prints the quote and the command without waiting. --dry-run waits for the window and previews but never sends.",
+    );
+  }
+  const index = argv.indexOf("--round");
+  const id = index < 0 ? undefined : argv[index + 1];
+  if ((yes || index >= 0) && (!id || !ROUND_ID.test(id) || index !== argv.lastIndexOf("--round"))) {
+    throw new Error("specify one --round <roundId> from blitz rounds or --quote");
+  }
+  const marketIndex = argv.indexOf("--market");
+  if (marketIndex >= 0 && (!id || marketIndex !== argv.lastIndexOf("--market")))
+    throw new Error("specify --market <address> only once and only with --round");
+  const pinnedMarket = marketIndex < 0 ? undefined : addr(argv[marketIndex + 1], "market");
+  const plan = parsePicks(pickRaw, usdtStr, "<usdt>");
+  const rounds = await deps.upcomingRounds();
+  const current = now();
+  const round = selectBlitzRound(rounds, id, quote, current);
+  if (!round) throw new Error(id === undefined ? "no upcoming Blitz round" : `Blitz round ${id} not found or already started`);
+  const market = addr(round.marketAddress, "market");
+  if (pinnedMarket && market !== pinnedMarket)
+    throw new Error(`Blitz round ${id} is market ${market}, not the given ${pinnedMarket}; nothing was sent. Quote again`);
+  const { tradingStart, tradingEnd, raceEnd } = round;
+  if (![tradingStart, tradingEnd, raceEnd].every(Number.isSafeInteger) ||
+      !(tradingStart < tradingEnd && tradingEnd <= raceEnd)) {
+    throw new Error("invalid Blitz round timing: expected safe integers tradingStart < tradingEnd <= raceEnd");
+  }
+  if (!(round.tradingStart > current + ENTRY_LEAD_SECONDS)) throw new Error("Blitz round needs more than 8 seconds before trading starts");
+  if (typeof round.roundId === "string" ? !ROUND_ID.test(round.roundId) : !Number.isSafeInteger(round.roundId) || round.roundId < 0) {
+    throw new Error("invalid Blitz round ID");
+  }
+  const roundId = safeText(String(round.roundId), Infinity);
+  await verifyMarket(market, deps.readVersion);
+  const wallet = await deps.bawWallet();
+
+  const { outcomes } = await deps.marketOutcomes(market);
+  const { legs, cost: amount } = selectLegs(plan, outcomes);
+  const allowance = await deps.usdtAllowance(wallet);
+  if (allowance < amount) throw new Error(`Router allowance ${fmt(allowance)} < ${fmt(amount)} USDT. Approve ahead of time: bun scripts/baw-42.ts approve ${fmt(amount)}`);
+  if (await deps.usdtBalance(wallet) < amount) throw new Error(`USDT balance below round cost ${fmt(amount)}`);
+  const { data, details } = await quoteLegs(market, wallet, legs, integrator, deps.quoteMint);
+  for (const q of details) {
+    console.log(`Round ${roundId} (${market}): ${q.tokenId}=${q.outcome}, ${q.stake} USDT -> ~${q.otOut} OT (min ${q.minimum}, ${BLITZ_SLIPPAGE_PCT}% slippage), fee ${q.protocolFee} USDT protocol + ${q.integratorFee} USDT integrator (${describeIntegrator(integrator)})`);
+  }
+  const seconds = tradingStart - now();
+  console.log(`  Round cost ${fmt(amount)} USDT locked until settlement. Window opens in ${seconds}s and lasts 10s.`);
+  if (quote || dryRun) {
+    const picks = legs.map(l => `${l.token}:${fmt(l.stake)}`).join(",");
+    const command = `bun scripts/baw-42.ts blitz ${picks} ${usdtStr} --round ${roundId} --market ${market} --yes`;
+    if (quote) {
+      console.log(command);
+      console.log(`Run it before trading starts in ${seconds}s (8s cutoff). Nothing was sent.`);
+      return;
+    }
+    // No runnable --yes line here: this round's window is used by the dry run itself.
+    console.log(`  Picks: ${picks}`);
+    console.log("This dry run uses that round's window; to enter, quote a later round with --quote.");
+  }
+
+  // Binance simulates against the latest mined block, which can still be stamped before
+  // tradingStart for a moment after the window opens, so start one second in
+  while (Date.now() < round.tradingStart * 1000 + 1000) await deps.sleep(50);
+  const retryDeadline = (round.tradingEnd - 1) * 1000;
+  async function pauseBeforeRetry() {
+    const remaining = retryDeadline - Date.now();
+    if (remaining > 0) await deps.sleep(Math.min(250, remaining));
+  }
+  const mintExpect: PreviewExpectation = { wallet, to: ROUTER, maxUsdtOut: amount };
+  if (dryRun) {
+    let result = "window closed";
+    while (Date.now() < retryDeadline) {
+      let bad: string | null;
+      try {
+        const p = await deps.baw(["contract-call", "preview", "--binanceChainId", BINANCE_CHAIN_ID, "--from", wallet, "--to", ROUTER, "--value", "0", "--inputData", data]);
+        bad = cleanPreview(p, mintExpect);
+      } catch (err) {
+        bad = (err as Error).message;
+      }
+      console.log(safeLines(`  dry run: preview ${bad ?? "clean"}`));
+      if (!bad) {
+        result = "clean";
+        break;
+      }
+      await pauseBeforeRetry();
+    }
+    console.log(`  dry run result: ${result}; nothing sent`);
+    return;
+  }
+
+  // Every exit from here says how to recover. Ctrl-C prints a message for the stage it interrupts:
+  // a mint or claim in flight may or may not land, so those messages say how to check.
+  const recovery = `When the round is finalised, check and claim with: bun scripts/baw-42.ts claim ${market}`;
+  let stage: "mint" | "settle" | "claim" = "mint";
+  const stop = () => {
+    console.log(safeLines({
+      mint: `Stopped while sending the mint; it may or may not have been sent. Check baw wallet tx-history --json. If it was sent:\n${recovery}`,
+      settle: `Stopped before claiming; your stake stays in the round.\n${recovery}`,
+      claim: `Stopped while claiming; the claim may still land. Check with: bun scripts/baw-42.ts claim ${market} (it says "Nothing to claim" if it landed).`,
+    }[stage]));
+    (deps.exit ?? process.exit)(130);
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  try {
+    // Retry only while nothing has been broadcast, so a slow receipt never causes a second mint
+    const baseline = await holdings(legs, market, wallet, deps.holding);
+    let mint: SendResult = { sent: false };
+    while (!mint.sent && Date.now() < retryDeadline) {
+      mint = await previewExecute(data, mintExpect, "mint", deps.baw, undefined, deps.receipt);
+      if (!mint.sent) await pauseBeforeRetry();
+    }
+    if (!mint.sent) {
+      console.log("  Missed the window; nothing was bought.");
+      return;
+    }
+    if (mint.status === "reverted") {
+      console.log("  The mint reverted on-chain (only gas was spent); nothing was bought.");
+      return;
+    }
+    stage = "settle";
+    if (mint.status === "unconfirmed") {
+      console.log(`  Mint unconfirmed. Check baw wallet tx-history --json. ${recovery}`);
+      return;
+    }
+    await measureMint(legs, market, wallet, deps.holding, baseline);
+
+    // Settlement: Lens getUserState reverts on ended Blitz markets, so use REST + balanceOf.
+    // Rounds settled about 15s after raceEnd in testing; give up after 5 minutes.
+    const deadline = round.raceEnd + 300;
+    let m = await marketOutcomesRetry(market, deps.marketOutcomes, console.log, undefined, deps.sleep);
+    while (m?.status !== "finalised" && now() < deadline) {
+      await deps.sleep(4000);
+      m = (await marketOutcomesRetry(market, deps.marketOutcomes, console.log, undefined, deps.sleep)) ?? m;
+    }
+    if (!m || m.status !== "finalised" || m.resolvedAnswer === null) {
+      console.log(`  Round not finalised after 5 minutes (status: ${safeText(m?.status) || "unknown"}).\n  ${recovery}`);
+      return;
+    }
+    const winnerId = parseTokenId(m.resolvedAnswer);
+    const winner = outcomes.find((o) => parseTokenId(o.tokenId) === winnerId)?.name ?? `tokenId ${winnerId}`;
+    console.log(`  Winner: ${safeText(winner)}.`);
+    for (const l of legs) console.log(`  ${l.token}=${l.name} (${fmt(l.stake)} USDT): ${l.token === winnerId ? "won" : "lost"}`);
+    const leg = legs.find(l => l.token === winnerId);
+    if (!leg) {
+      console.log(`  Nothing to claim. Round net ${fmt(-amount)} USDT.`);
+      return;
+    }
+    const unclaimed = `Round net so far ${fmt(-amount)} USDT before any claim. ${recovery}`;
+    try {
+      const { token: tokenId, sessionAmount: holding } = leg;
+      if (!holding || await deps.holding(market, wallet, tokenId) < holding) {
+        console.log(`  Session winning balance unavailable. ${unclaimed}`);
+        return;
+      }
+      const payout = await expectedPayout(deps, market, wallet, tokenId, holding);
+      if (!payout) {
+        console.log(`  Could not verify the expected payout. ${unclaimed}`);
+        return;
+      }
+      const before = await deps.usdtBalance(wallet);
+      const claimData = deps.claimCalldata(wallet, tokenId, holding);
+      stage = "claim";
+      const claim = await previewExecute(claimData, { wallet, to: market, maxUsdtOut: 0n, minUsdtIn: payout, claimToken: tokenId }, "claim", deps.baw, undefined, deps.receipt);
+      if (!claim.sent || claim.status !== "success") {
+        console.log(`  Claim not completed. ${recovery}`);
+        return;
+      }
+      const after = await deps.usdtBalance(wallet);
+      console.log(`  Claimed ${fmt(after - before)} USDT. Round net ${fmt(after - before - amount)} USDT.`);
+    } catch (err) {
+      console.log(safeLines(`  Error while claiming: ${(err as Error).message}\n  ${recovery}`));
+    }
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
+}
+
+const autoDeps = {
+  ...marketDeps, now, sleep,
+  autoReceipt: (hash: Hex, deadline?: number) => {
+    if (deadline === undefined) return receiptStatus(hash);
+    const timeout = Math.min(120_000, deadline * 1000 - Date.now());
+    if (timeout <= 0) throw new Error("Sweep deadline reached");
+    return rpc().waitForTransactionReceipt({ hash, timeout }).then(r => r.status);
+  },
+  outcomes: (market: Address, deadline?: number) => {
+    const remaining = deadline === undefined ? 30_000 : deadline * 1000 - Date.now();
+    if (remaining <= 0) return Promise.resolve(null);
+    return marketOutcomesRetry(market, marketOutcomes, console.error, AbortSignal.timeout(Math.min(30_000, remaining)));
+  },
+  allowance: (wallet: Address) => rpc().readContract({
+    address: USDT, abi: erc20Abi, functionName: "allowance", args: [wallet, ROUTER],
+  }),
+  balance: (wallet: Address) => rpc().readContract({
+    address: USDT, abi: erc20Abi, functionName: "balanceOf", args: [wallet],
+  }),
+  emit: (event: Record<string, unknown>) => console.log(JSON.stringify(event)),
+  signals(handler: () => void) {
+    process.on("SIGINT", handler);
+    process.on("SIGTERM", handler);
+    return () => {
+      process.off("SIGINT", handler);
+      process.off("SIGTERM", handler);
+    };
+  },
+  exit: () => process.exit(130),
+};
+
+const CONTRACT_ERROR = /^(35180[1-6]|351716|953401)$/;
+const sessionMessage = "Binance Agentic Wallet session ended; sign in again, then restart";
+
+async function connected(run: typeof baw) {
+  try {
+    const response = await run(["wallet", "status"]);
+    return response?.success !== false && (response?.data?.status ?? response?.status) === "CONNECTED";
+  } catch { return false; }
+}
+
+async function cmdAuto(args: string[], deps: typeof marketDeps) {
+  const config = parseAuto(args);
+  let wallet: Address;
+  try { wallet = await deps.bawWallet(); }
+  catch (error) {
+    if (await connected(deps.baw)) throw error;
+    autoDeps.emit({ event: "stop", live: config.live, reason: "session_expired", message: sessionMessage });
+    return;
+  }
+  await withAutoLock(config, wallet, { ...autoDeps, ...deps });
+}
+
+export async function withAutoLock(config: ReturnType<typeof parseAuto>, wallet: Address,
+  deps: Omit<AutoDeps, "journal" | "ownsLock">, acquire = lockWallet) {
+  let interrupted = false;
+  let handle = () => { interrupted = true; };
+  const unsubscribe = deps.signals(() => handle());
+  try {
+    let journal;
+    try { journal = acquire(wallet, undefined, config.reconciled); }
+    catch (error) {
+      deps.emit({ event: "start_refused", live: config.live, message: safeText(String(error), 500) });
+      throw error;
+    }
+    const { release, ownsLock } = journal;
+    process.once("exit", release);
+    try {
+      return await runAuto(config, wallet, { ...deps, ownsLock, journal, signals(handler) {
+        handle = handler;
+        if (interrupted) handler();
+        return () => {};
+      } });
+    } finally {
+      process.off("exit", release);
+      release();
+    }
+  } finally { unsubscribe(); }
+}
+
+export type AutoDeps = Pick<typeof autoDeps, "now" | "sleep" | "autoReceipt" | "outcomes" | "allowance" |
+  "bnbBalance" | "gasPrice" | "balance" | "holding" | "simulateClaim" | "simPayout" | "emit" | "signals" | "exit" | "upcomingRounds" | "readVersion" | "quoteMint" | "baw"> & { ownsLock: () => boolean; journal: ReturnType<typeof lockWallet> };
+
+export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Address, d: AutoDeps) {
+  const sessionStart = d.now();
+  const s = new Session(config);
+  const { live } = config;
+  let maxCost = config.pick.cost;
+  const approve = () => `bun scripts/baw-42.ts approve ${fmt(BigInt(config.maxRounds) * maxCost)}`;
+  const readFailures = new Map<Entry, number>();
+  const expired = (deadline?: number) => deadline !== undefined && d.now() >= deadline;
+  const integrator = loadIntegrator();
+  const emit = (event: string, fields: Record<string, unknown>) => d.emit({ event, live, ...fields });
+  for (const r of d.journal.entered) s.restore(r);
+  let halted = false;
+  let reconcile = false;
+  let exitAfterSend = false;
+  let interrupted = false;
+  let sending: Entry | undefined;
+  const unsubscribe = d.signals(() => {
+    if (interrupted) {
+      if (sending) {
+        exitAfterSend = true;
+        emit("exit_after_send", { roundId: sending.id, market: sending.market, message: "Exiting when current send resolves" });
+        return;
+      }
+      emit("stop", { reason: "second signal", ...s.recovery() });
+      d.exit();
+    }
+    interrupted = true;
+    s.reason ||= "signal";
+  });
+
+  let sweeping = false;
+  let stopDetails: Record<string, unknown> = {};
+  async function checkGas() {
+    // Both reads retry; if either still fails the floor is unknown and live mode stops (fail closed).
+    const [balance, price] = await Promise.all([
+      readBalance(() => d.bnbBalance(wallet)),
+      readBalance(() => d.gasPrice()),
+    ]);
+    const estimate = 2n * (price ?? 0n) * 1_500_000n;
+    const floor = estimate > config.minBnb ? estimate : config.minBnb;
+    if (balance !== null && price !== null && balance >= floor) return;
+    const reason = balance === null || price === null ? "gas_unknown" : "low_gas";
+    const details = { balance: balance === null ? null : fmt(balance), floor: price === null ? null : fmt(floor), unit: "BNB" };
+    if (!live) emit("warning", { reason, ...details });
+    else if (!s.reason) {
+      s.reason = reason;
+      stopDetails = details;
+    }
+  }
+
+  async function send(entry: Entry, data: Hex, action: "mint" | "claim", allowed: () => boolean, minUsdtIn?: bigint, deadline?: number) {
+    const mint = action === "mint";
+    const expect: PreviewExpectation = { wallet, to: mint ? ROUTER : entry.market, maxUsdtOut: mint ? entry.cost : 0n,
+      ...(minUsdtIn !== undefined && { minUsdtIn, claimToken: entry.winner!.token }) };
+    const fields = { roundId: entry.id, action } as const;
+    let clean = false;
+    let deferred = false;
+    let payment = 0n;
+    let requestId = "";
+    let journalBegun = false;
+    let intentFailure = "an error occurred after recording intent";
+    let executeAttempted = false;
+    let result: SendResult = { sent: false };
+    try {
+      let failed = false;
+      const run = async (args: string[]) => {
+        try {
+          const response = await d.baw(args);
+          // Contract-level rejections (reverts, limits, one-at-a-time) are not session problems; skip the
+          // extra status call for them so preview retries inside the 10 s window stay fast.
+          failed = response?.success !== true && !CONTRACT_ERROR.test(String(response?.error?.code ?? response?.code ?? ""));
+          return response;
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      };
+      result = await previewExecute(data, expect, action, run, {
+        receipt(hash) {
+          d.journal.broadcast(hash);
+          if (expired(deadline)) throw new Error("Sweep deadline reached");
+          return d.autoReceipt(hash, deadline);
+        },
+        log(message) {
+          if (!clean) emit("preview", { ...fields, clean, message: safeText(message, 500) });
+          else console.error(safeLines(message));
+        },
+        beforeExecute(p) {
+          clean = true;
+          emit("preview", { ...fields, clean });
+          deferred = !allowed();
+          if (!live || deferred || reconcile) return false;
+          if (!d.ownsLock()) throw new Error("Lost wallet lock");
+          requestId = p.data.requestId;
+          if (!mint) payment = previewClaimPayment(p.data.simulationResult.balanceChanges, wallet);
+          d.journal.begin({ ...fields, market: entry.market, stake: fmt(entry.cost), requestId },
+            mint ? entry : undefined);
+          journalBegun = true;
+          // Fsync can consume the remaining trading window or claim margin.
+          deferred = !allowed();
+          if (!d.ownsLock()) {
+            intentFailure = "the lock was lost after recording intent";
+            throw new Error("Lost lock while recording intent");
+          }
+          if (deferred) {
+            d.journal.finish("rejected");
+            return false;
+          }
+          executeAttempted = true;
+          sending = entry;
+          return true;
+        },
+      });
+      if (sending) {
+        const status = !result.sent ? "rejected" : result.status === "success" || result.status === "reverted"
+          ? result.status : "unconfirmed";
+        d.journal.finish(status);
+        reconcile = status === "unconfirmed";
+      }
+      if ((failed || (result.sent && result.hash === "0x")) && !await connected(d.baw) && !reconcile) {
+        halted = true;
+        s.reason = "session_expired";
+        stopDetails = { message: sessionMessage };
+        if (sweeping) emit("stop", { reason: s.reason, ...stopDetails });
+      }
+    } catch (error) {
+      reconcile = journalBegun;
+      halted = true;
+      s.reason = "error";
+      emit("send_error", { ...fields, message: safeText(String(error), 500) });
+      result = executeAttempted ? { sent: true, hash: result.sent ? result.hash : "0x", status: "unconfirmed" } : { sent: false };
+    }
+    sending = undefined;
+    if (reconcile) {
+      s.reason = "unconfirmed";
+      emit("reconcile_required", { ...fields, market: entry.market, requestId, executeAttempted,
+        ...(!executeAttempted && {
+          message: intentFailure + "; no execute was attempted for this request. Confirm in `baw wallet tx-history --json`, then re-run with `--reconciled`.",
+        }),
+        hash: result.sent ? result.hash : undefined, command: "baw wallet tx-history --json" });
+    }
+    if (result.sent) emit("sent", { ...fields, ...result });
+    if (exitAfterSend) {
+      if (mint && result.sent && result.status !== "reverted") s.enter(entry);
+      if (!mint && result.sent && result.status === "success") s.claimedWinner(entry);
+      emit("stop", { reason: "second signal", ...s.recovery() });
+      d.exit();
+    }
+    return { result, payment, clean, simulated: !live && clean && !deferred, deferred };
+  }
+
+  async function claim(entry: Entry, nextStart?: number, deadline?: number) {
+    let preparing = true;
+    const safe = () => !expired(deadline) && safeToClaim(d.now(), nextStart);
+    if (halted || reconcile || s.attempted.has(entry) || !safe()) return;
+    const { id: roundId, market } = entry;
+    const { token, sessionAmount: amount } = entry.winner!;
+    try {
+      await verifyMarket(entry.market, d.readVersion);
+      if (!safe()) return;
+      if (amount <= 0n || await d.holding(market, wallet, token) < amount)
+        throw new Error("Session winning balance unavailable");
+      // Same payout floor as single-round Blitz: no verifiable expected payout, no automatic claim.
+      if (!safe()) return;
+      const expected = await expectedPayout(d, market, wallet, token, amount, safe);
+      if (!safe()) return;
+      if (!expected) throw new Error("Could not verify the expected payout");
+      const before = await d.balance(wallet);
+      if (!safe()) return;
+      const receiptDeadline = nextStart === undefined ? deadline : Math.min(nextStart - 2, deadline ?? Infinity);
+      preparing = false;
+      const { result, deferred, payment } = await send(entry, claimCalldata(wallet, token, amount), "claim", safe, expected, receiptDeadline);
+      if (deferred) return;
+      if (!result.sent || result.status !== "success") throw new Error("Claim not confirmed");
+      s.claimedWinner(entry);
+      // Unrelated deposits can inflate the delta, and simulation can overstate actual proceeds.
+      const after = expired(deadline) ? before : await d.balance(wallet).catch(() => before);
+      const delta = after - before;
+      const received = delta <= 0n ? 0n : delta < payment ? delta : payment;
+      if (!s.carriedOver.has(market) && received > 0n) s.claimed += received;
+      emit("claim", { roundId, received: fmt(received), success: true });
+    } catch (error) {
+      if (exitAfterSend) throw error;
+      if (preparing) {
+        const failures = (readFailures.get(entry) ?? 0) + 1;
+        readFailures.set(entry, failures);
+        if (failures >= 3) s.attempted.add(entry);
+        emit("claim", { roundId, success: false, message: safeText(String(error), 500), readFailures: failures, retryable: failures < 3 });
+        return;
+      }
+      // Even a lost execute response may mean a successful claim. Leave recovery to the user.
+      s.attempted.add(entry);
+      emit("claim", { roundId, success: false, message: safeText(String(error), 500) });
+    }
+  }
+
+  async function poll(nextStart?: number, deadline?: number) {
+    // Poll independently so a delayed API result cannot hide subsequent losses or wins.
+    for (const entry of [...s.pending, ...s.carriedPending]) {
+      if (expired(deadline)) return;
+      if (d.now() < entry.raceEnd) continue;
+      let winningToken;
+      try {
+        const m = await d.outcomes(entry.market, deadline);
+        if (m?.status !== "finalised" || m.resolvedAnswer == null) continue;
+        winningToken = parseTokenId(String(m.resolvedAnswer));
+      } catch (error) {
+        console.error(safeText(String(error), 500));
+        continue;
+      }
+      const winner = entry.legs.find(l => l.token === winningToken);
+      let payout: bigint | null = winner ? null : 0n;
+      if (winner && !expired(deadline)) {
+        try {
+          if (s.carriedOver.has(entry.market)) await verifyMarket(entry.market, d.readVersion);
+          payout = await expectedPayout(d, entry.market, wallet, winningToken, winner.sessionAmount, () => !expired(deadline));
+        } catch (error) { console.error(safeText(String(error), 500)); }
+      }
+      const win = s.settle(entry, winningToken, payout);
+      emit("settled", { roundId: entry.id, win, winningToken: String(winningToken),
+        picked: entry.legs.map(l => String(l.token)), cost: fmt(entry.cost), expectedPayout: payout === null ? null : fmt(payout) });
+      if (live && !halted && !reconcile) {
+        try { d.journal.update(entry.market, winner ? { settled: "won", winningToken: String(winningToken) } : { settled: "lost" }); }
+        catch (error) {
+          halted = true;
+          s.reason = "error";
+          console.error(safeText(String(error), 500));
+          return;
+        }
+      }
+    }
+    for (const entry of s.winners) {
+      if (expired(deadline)) return;
+      await claim(entry, nextStart, deadline);
+    }
+  }
+
+  const invalidMarkets = new Set<string>();
+  // A round ID once listed with two markets stays refused for the session, even after one sibling drops out.
+  const ambiguousIds = new Set<string>();
+  async function enterNext() {
+    const rounds = await d.upcomingRounds();
+    const cutoff = d.now() + ENTRY_LEAD_SECONDS;
+    const r = rounds.find(r => {
+      if (!(r?.tradingStart > cutoff) || invalidMarkets.has(r.marketAddress) || ambiguousIds.has(String(r.roundId))) return false;
+      try { return !s.markets.has(addr(r.marketAddress, "market")); }
+      catch { return true; } // Report a malformed address once below.
+    });
+    if (!r) { s.checkLimits(); s.reason ||= "no upcoming round"; return; }
+    const { tradingStart, tradingEnd, raceEnd } = r;
+    const rawId = String(r.roundId);
+    const id = safeText(rawId, Infinity);
+    const skip = (reason: string) => {
+      s.skip();
+      emit("skipped", { roundId: safeText(id), reason: safeText(reason) });
+    };
+    let market: Address;
+    try { market = addr(r.marketAddress, "market"); }
+    catch (error) { invalidMarkets.add(r.marketAddress); return skip(String(error)); }
+    s.markets.add(market);
+    if (!(typeof r.roundId === "string" ? ROUND_ID.test(rawId) : Number.isSafeInteger(r.roundId) && r.roundId >= 0)
+      || ![tradingStart, tradingEnd, raceEnd].every(Number.isSafeInteger)
+      || tradingEnd <= tradingStart || raceEnd < tradingEnd) return skip("Invalid Blitz round");
+    if (rounds.some(x => x && String(x.roundId) === rawId && x.marketAddress !== r.marketAddress)) {
+      ambiguousIds.add(rawId);
+      return skip("ambiguous round (one round ID, two markets)");
+    }
+    await poll(tradingStart);
+    if (s.checkLimits()) return;
+    emit("round_selected", { roundId: id, market, tradingStart });
+    // Fail closed on this round, but a bad listing need not block unrelated V2 markets.
+    try { await verifyMarket(market, d.readVersion); }
+    catch (error) { return skip(String(error)); }
+    if (s.reason) return;
+    let selected, quoted;
+    try {
+      const m = await d.outcomes(market);
+      if (s.reason) return;
+      if (!m) return skip("outcomes fetch failed");
+      selected = selectLegs(config.pick, m.outcomes);
+      const { cost, legs } = selected;
+      if (s.checkLimits(cost)) return;
+      if (cost > maxCost) maxCost = cost;
+      if (await d.allowance(wallet) < cost) {
+        if (live) { s.reason ||= "allowance"; return; }
+        emit("warning", { roundId: id, reason: "allowance", message: "Live run would stop here. Approve USDT first.", command: approve() });
+      }
+      if (await d.balance(wallet) < cost) {
+        if (live) { s.reason ||= "balance"; return; }
+        emit("warning", { roundId: id, reason: "balance", message: "Live run would stop here. Fund the wallet with USDT." });
+      }
+      if (s.reason) return;
+      quoted = await quoteLegs(market, wallet, legs, integrator, d.quoteMint);
+    } catch (error) { return skip(error instanceof Error ? error.message : String(error)); }
+    const { legs, cost } = selected;
+    const { data, details } = quoted;
+    const entry: Entry = { id, market, legs, cost, raceEnd };
+    emit("quote", { roundId: id, legs: details, cost: fmt(cost), ...(details.length === 1 && details[0]) });
+    let nextPoll = d.now();
+    while (!s.reason && d.now() < tradingStart + 1) {
+      if (d.now() >= nextPoll && d.now() < tradingStart - 2) {
+        await poll(tradingStart);
+        nextPoll = d.now() + 3;
+        if (s.checkLimits(cost)) return;
+      }
+      await d.sleep(250);
+    }
+    if (!s.reason) await checkGas();
+    if (s.reason === "low_gas" || s.reason === "gas_unknown") return;
+    const open = () => !s.reason && d.now() >= tradingStart && d.now() < tradingEnd - 1;
+    let failures = 0;
+    while (open()) {
+      const before = live ? await holdings(legs, market, wallet, d.holding) : null;
+      if (!open()) break;
+      const { result, simulated, clean, deferred } = await send(entry, data, "mint", open);
+      if (simulated) {
+        s.enter(entry);
+        s.settle(entry, null, 0n);
+        emit("settled", { roundId: id, win: false, simulated: true, winningToken: null,
+          picked: legs.map(l => String(l.token)), cost: fmt(cost), expectedPayout: "0" });
+        return;
+      }
+      if (result.sent) {
+        if (result.status === "reverted") return skip("reverted");
+        s.enter(entry);
+        if (result.status === "success" && before !== null) {
+          await measureMint(legs, market, wallet, d.holding, before);
+          try { d.journal.update(market, { legs: journalLegs(legs) }); }
+          catch (error) { halted = true; throw error; }
+        }
+        return;
+      }
+      if (s.reason || deferred) break;
+      if (clean) return skip("execute rejected before broadcast");
+      if (++failures >= 3) return skip("three non-clean previews");
+      if (open()) await d.sleep(250);
+    }
+    if (s.reason !== "session_expired") skip(s.reason || "window closed");
+  }
+
+  try {
+    emit("start", { wallet, budget: fmt(config.budget), mode: live ? "live" : "dry run, simulating all entries as losses" });
+    try {
+      await checkGas();
+      while (!s.reason && s.entered < config.maxRounds) await enterNext();
+      s.checkLimits();
+    } catch (error) {
+      if (exitAfterSend) throw error;
+      s.reason ||= "error";
+      console.error(safeText(String(error), 500));
+    }
+    emit("stop", { reason: s.reason, ...stopDetails, ...(s.reason === "allowance" && { command: approve() }) });
+    sweeping = true;
+    const deadline = Math.max(s.lastRaceEnd, sessionStart) + SWEEP_SECONDS;
+    do {
+      await poll(undefined, deadline);
+      const retry = !halted && !reconcile && [...s.winners].some(entry => !s.attempted.has(entry));
+      if ((!s.pending.length && !s.carriedPending.length && !retry) || expired(deadline)) break;
+      await d.sleep(Math.min(4000, (deadline - d.now()) * 1000));
+    } while (true);
+    const summary = s.summary();
+    emit("summary", summary);
+    return summary;
+  } finally {
+    unsubscribe();
+  }
+}
+
+function help(): void {
+  const defaults = describeIntegrator(loadIntegrator({}));
+  let current: string;
+  try {
+    current = describeIntegrator(loadIntegrator());
+  } catch (error) {
+    current = `invalid (${(error as Error).message})`;
+  }
+  const config = current === defaults ? current : `${current}, default ${defaults}`;
+  console.log(`42.space x Binance Agentic Wallet helper (signing is done by the baw CLI)
+
+Usage:
+  bun scripts/baw-42.ts wallet                                  Agentic Wallet address, BNB, USDT, Router allowance
+  bun scripts/baw-42.ts approve <usdt>                          set the Router's USDT allowance to exactly <usdt> (0 = revoke)
+  bun scripts/baw-42.ts markets [--status live|ended|finalised] [--category <slug>] [--search <text>] [--limit <n>]
+                                                                by volume (default live, 20 results, max 50)
+  bun scripts/baw-42.ts positions [wallet]                      open positions and totals
+  bun scripts/baw-42.ts market <market>                         outcomes, tokenIds and prices
+  bun scripts/baw-42.ts buy <market> <picks> <usdt> [slip%]   quote + baw commands to buy (default slippage ${DEFAULT_SLIPPAGE_PCT}%)
+  bun scripts/baw-42.ts sell <market> <tokenIds> [amount|all] [slip%]
+                                                                quote + baw commands to sell
+  bun scripts/baw-42.ts claim <market>|all                      claim commands for finalised markets
+  bun scripts/baw-42.ts wait <txHash>                           wait until a tx is mined
+  bun scripts/baw-42.ts blitz auto --pick <picks> [--stake <usdt>] --budget <usdt> --max-rounds <n> --max-losses <n>
+                                [--min-bnb <bnb>] [--live --confirm-budget <usdt>] [--reconciled]  dry run assumes losses by default, live sends automatically
+                                --min-bnb sets a positive gas reserve (default 0.001 BNB, raised for current gas prices)
+                                --reconciled clears an unresolved send after checking baw wallet tx-history --json, preserving entered rounds
+  bun scripts/baw-42.ts blitz rounds                            next Blitz / Token Race rounds
+  bun scripts/baw-42.ts blitz <picks> <usdt> --round <roundId> [--market <address>] --yes     enter the specified Blitz round, claim if a pick wins (SENDS without asking)
+  bun scripts/baw-42.ts blitz <picks> <usdt> [--round <roundId> [--market <address>]] --quote   quote a round at least 60s away or the given round and print the --yes command with --round and --market without waiting or sending
+  bun scripts/baw-42.ts blitz <picks> <usdt> [--round <roundId> [--market <address>]] --dry-run wait for the specified or next window and preview, never sends
+
+Manual picks: one ID (8), a list (8,16) or all. Override per outcome with 8:2,16 (USDT) or 8:100,16:all (OT).
+Blitz picks: 2, 1,4, all, random, random:N (distinct), or 1:2,4:0.5 (tokenId:USDT).
+Picks without amounts use the per-outcome default. Auto requires --stake for all/random and for any ID without its own stake.
+One atomic mint per round. A payout below total cost or an unknown payout counts as a loss.
+
+Environment: BSC_RPC (optional, defaults to https://bsc-dataseed.bnbchain.org)
+             INTEGRATOR_ADDRESS / INTEGRATOR_FEE_BPS (optional; current ${config})
+Tutorial: docs/binance-agentic-wallet-tutorial.md`);
+}
+
+// === MAIN ===
+const commands: Record<string, (argv: string[]) => Promise<void>> = {
+  wallet: () => cmdWallet(),
+  approve: cmdApprove,
+  markets: cmdMarkets,
+  positions: cmdPositions,
+  market: cmdMarket,
+  buy: cmdBuy,
+  sell: cmdSell,
+  claim: cmdClaim,
+  wait: cmdWait,
+  blitz: cmdBlitz,
+};
+
+async function main(): Promise<void> {
+  const [cmd, ...rest] = process.argv.slice(2);
+  const run = cmd ? commands[cmd] : undefined;
+  if (!run) {
+    help();
+    process.exit(cmd && cmd !== "help" ? 1 : 0);
+  }
+  try {
+    await run(rest);
+  } catch (e) {
+    console.error(`Error: ${String((e as Error)?.message ?? e).split("\n").slice(0, 6).map(line => safeText(line, 500)).join("\n")}`);
+    process.exit(1);
+  }
+}
+
+if (import.meta.main) await main();
+
+export { cleanPreview, type PreviewExpectation };
