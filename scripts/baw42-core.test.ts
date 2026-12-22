@@ -166,7 +166,7 @@ test("smartEps covers tiny, normal and large trades", () => {
   expect(smartEps(10000)).toBe(10n ** 18n / 10000n);
 });
 
-test("1 USDT buy encodes tiny trade epsilon and default integrator terms", () => {
+test("1 USDT buy encodes tiny trade epsilon and no integrator by default", () => {
   const input = mintCalldata(market, wallet, tokenId, 10n ** 18n, quote, minOut, 1, loadIntegrator({}));
   const decoded = decodeFunctionData({ abi: routerV2Abi, data: input });
   if (decoded.functionName !== "swap") throw new Error("expected swap");
@@ -175,8 +175,8 @@ test("1 USDT buy encodes tiny trade epsilon and default integrator terms", () =>
   expect(guess).toBe(encodeAbiParameters(parseAbiParameters("uint256, uint256, uint256"), [
     quote, 50n, 200000000000000000n,
   ]));
-  expect(integrator).toBe("0x75145EbAF0568f22baCE4052bc18422686cE0524");
-  expect(fee).toBe(40n);
+  expect(integrator).toBe("0x0000000000000000000000000000000000000000");
+  expect(fee).toBe(0n);
 });
 
 for (const [label, env] of [
@@ -357,7 +357,7 @@ test("RPC requires HTTPS except for local nodes", () => {
 });
 
 test("atomic mint preserves each exact swap and leaves single calldata unchanged", () => {
-  const config = loadIntegrator({ INTEGRATOR_FEE_BPS: "73" });
+  const config = loadIntegrator({ INTEGRATOR_ADDRESS: "0x3333333333333333333333333333333333333333", INTEGRATOR_FEE_BPS: "73" });
   const unit = 10n ** 18n;
   const legs = [{ token: 1n, stake: 2n * unit, otOut: 100n, minOut: 90n },
     { token: 4n, stake: unit / 2n, otOut: 30n, minOut: 27n }];
@@ -378,7 +378,7 @@ test("atomic mint preserves each exact swap and leaves single calldata unchanged
 });
 
 test("atomic sell preserves each exact swap and leaves single calldata unchanged", () => {
-  const config = loadIntegrator({ INTEGRATOR_FEE_BPS: "73" });
+  const config = loadIntegrator({ INTEGRATOR_ADDRESS: "0x3333333333333333333333333333333333333333", INTEGRATOR_FEE_BPS: "73" });
   const unit = 10n ** 18n;
   const legs = [{ token: 1n, amount: 2n * unit, minOut: 90n },
     { token: 4n, amount: unit / 2n, minOut: 27n }];
@@ -455,4 +455,26 @@ test("claimCandidates ignores null rows and dedupes addresses", () => {
 test("safeLines keeps line breaks and indentation but strips control and format characters", () => {
   expect(safeLines("  a\u001b[31m\n  b\u202e\u200bc")).toBe("  a [31m\n  b  c");
   expect(safeLines("x".repeat(5), 3)).toBe("xx…");
+});
+
+test("mint offsets lower each quoted minimum by wei, never to zero, and enforce the cap", () => {
+  const config = loadIntegrator({});
+  const legs = [90n, 27n].map((minOut, i) => ({
+    token: BigInt(i + 1), stake: 10n ** 18n, otOut: 100n, minOut,
+  }));
+  const encode = (offset?: bigint) => multiMintCalldata(market, wallet, legs, config, offset);
+  expect(encode(0n)).toBe(encode());
+  for (const offset of [7n, 26n]) {
+    const decoded = decodeFunctionData({ abi: routerV2Abi, data: encode(offset) });
+    if (decoded.functionName !== "multicall") throw new Error("expected multicall");
+    expect(decoded.args[0]).toHaveLength(2);
+    decoded.args[0].forEach(({ callData }, i) => {
+      const swap = decodeFunctionData({ abi: routerV2Abi, data: callData });
+      if (swap.functionName !== "swap") throw new Error("expected swap");
+      const minimum = legs[i]!.minOut - offset;
+      expect(swap.args[3].minOutOrMaxIn).toBe(minimum);
+    });
+  }
+  // An offset that would reach a leg's minimum (27) would remove its slippage floor: refuse.
+  for (const offset of [-1n, 27n, 28n, 999_999n, 1_000_000n]) expect(() => encode(offset)).toThrow("offset");
 });

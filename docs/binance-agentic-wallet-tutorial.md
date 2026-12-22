@@ -10,9 +10,9 @@ and [`baw-test-run-2026-12-20.md`](baw-test-run-2026-12-20.md).
 
 > ⚠️ This is real money on BNB Smart Chain. Start with $1–5. Read [Step 7](#step-7-understand-pricing-before-you-trade)
 > before your first trade: prices on 42 move with every trade, and selling early costs more than you might expect.
-> You can lose everything you put in, and transactions are final. Nothing here is investment advice. 42.space's
-> [Terms of Use](https://docs.42.space/legal/terms-of-use) apply, including its list of restricted countries
-> (among them the United States and the United Kingdom).
+> You can lose everything you put in, and transactions are final. Nothing here is investment advice. Trading is
+> subject to 42.space's [Terms of Use](https://docs.42.space/legal/terms-of-use): the skill asks you to agree to
+> them before your first trade (`bun scripts/baw-42.ts terms accept` records it).
 
 ## How it fits together
 
@@ -68,8 +68,8 @@ npx skills add binance/binance-skills-hub --skill binance-agentic-wallet -g -a c
 ## Step 3: Install the `baw` CLI
 
 ```bash
-npm install -g @binance/agentic-wallet@1.12.0
-baw cli-check --required-version 1.12.0 --json     # expect "needUpdateCli": false
+npm install -g @binance/agentic-wallet@1.13.3
+baw cli-check --required-version 1.13.3 --json     # expect "needUpdateCli": false
 baw wallet status --json                            # expect "UNCONNECTED" before you sign in
 ```
 
@@ -210,9 +210,8 @@ before you commit.
 - Regular markets: about 1% per trade in our test (0.0099 USDT on a 1 USDT buy). The rate is set by 42's
   contracts, so go by the `fee` line in each quote, which comes from 42's own simulation.
 - Blitz: 1.0% protocol fee.
-- Integrator fee: `baw-42.ts` adds **0.40%** (40 bps) on every buy and sell, paid to Binance's integrator
-  `0x7514…0524`, the same rate Binance Agentic Wallet trades pay. Quotes show it next to the protocol fee.
-  To change or turn it off, set `INTEGRATOR_ADDRESS` / `INTEGRATOR_FEE_BPS` in `.env` (`INTEGRATOR_FEE_BPS=0` = off).
+- Integrator fee: none. `baw-42.ts` adds nothing on top of 42's protocol fee; quotes show `0 USDT integrator (none)`.
+  To add one, set `INTEGRATOR_ADDRESS` and `INTEGRATOR_FEE_BPS` in `.env`.
 
 ---
 
@@ -241,7 +240,7 @@ bun scripts/baw-42.ts buy <marketAddress> 8:2,16 0.5           # 2 USDT on 8 and
 
 Use IDs from the market listing. `8,16` uses the default stake twice and `all` uses it once per outcome.
 The default is required even with explicit stakes. Manual trades reject duplicates and random picks.
-In the second example, check both quotes, each minimum, both fees per outcome and the 2.5 USDT total.
+In the second example, check both quotes, each minimum, the fees per outcome and the 2.5 USDT total.
 If allowance is short, preview and confirm one exact 2.5 USDT approval first. After it mines, preview
 and confirm the Router multicall once. If either swap fails, both revert.
 
@@ -252,7 +251,7 @@ Buy BNB (tokenId 2) with 1 USDT
   expected:        31.51 OT
   minimum (slip):  29.9345 OT  (5% slippage; below this the tx reverts)
   price:           0.03141667 -> 0.03141730 (your buy moves the curve)
-  fee:             0.0099 USDT protocol + 0.0040 USDT integrator (0x7514…0524 at 40 bps (0.40%))
+  fee:             0.0099 USDT protocol + 0 USDT integrator (none)
 
 Transactions (run in order; wait for each to be mined before previewing the next):
   1. approve the 42 Router to spend exactly 1 USDT
@@ -305,7 +304,7 @@ For a list like `8,16`, the positional amount applies to each ID without an over
 to the full holding. Amounts round down to 0.01 OT. `all` skips (and prints) holdings below that tick
 or below the requested amount, while naming an ID whose holding is below the rounded amount stops the command.
 
-Check expected and minimum USDT and both fees for each outcome, then review the totals. Each token
+Check expected and minimum USDT and the fees for each outcome, then review the totals. Each token
 with insufficient allowance needs a separate ERC-6909 approval on the market for the exact sell amount.
 Preview, confirm, execute and wait for each approval individually. Once all are mined, preview and
 confirm the sale as one transaction. Each outcome has its own minimum and the swaps succeed or revert together.
@@ -334,23 +333,30 @@ bun scripts/baw-42.ts claim <marketAddress>
 
 ## Step 11 (advanced): Blitz / Token Race
 
-[Blitz](https://docs.42.space/getting-started/publish-your-docs/blitz.md) is a 30-second race between
-BTC, ETH and SOL. You back one or more outcomes, and that round's whole pool goes to the winner's holders.
+Blitz (Token Race in the 42 app) is a short race between BTC, ETH and SOL. You back one or more assets,
+and the round's whole USDT pool goes to holders of the winner, pro rata. Read "Blitz / Token Race" in
+[`SKILL.md`](../SKILL.md) first: it explains each phase, its price and the risks.
 
-- **Mint only.** You can't sell; your stake is locked until the round settles.
-- **10-second trading window** (`tradingStart` → `tradingEnd`). Outside it the Router reverts.
-- Rounds run every ~37 seconds during the day. On our test day the last one started just before 20:00 UTC;
-  `blitz rounds` shows what's scheduled.
-- The price is flat (0.1) when the window opens and moves once the race starts.
-- **You have to claim if you win.**
-- If you stop `blitz --yes` with Ctrl-C after the mint, it prints the `claim <market>` command. Once the round is finalised, `claim all` will also find your winner.
+- **Pre-trade, at the base price (0.10 USDT per token today), is the cheapest entry, and the only phase this
+  skill sends in.** After it, a round may have a premium countdown and a Live window where buying stays open at a
+  higher price; then trading locks until the race ends.
+- **The skill reads each round's clock**: timestamps from 42's API and the price at every second from the chain.
+  `blitz rounds` and `--quote` print them. Nothing about the timing is hard-coded.
+- **Mint only.** You can't sell; your stake is locked until the round settles. Losing picks pay nothing.
+- **Buying all three outcomes seeds the round.** One of your tokens wins, but fees and later buyers decide
+  whether you get back more than you paid.
+- **You have to claim if you win.** If you stop `blitz --yes` with Ctrl-C after the mint, it prints the
+  `claim <market>` command. Once the round is finalised, `claim all` will also find your winner.
+- **Points:** see [docs.42.space](https://docs.42.space).
 
-There's no time to preview and confirm by hand inside a 10-second window, so the `blitz` command does it
-for you: it builds the trade before the window, previews when it opens, and **sends only if the preview
-is clean** (simulation OK, no risks, no App confirmation needed). Then it waits for settlement and claims
-if you won. Sending needs `--round <roundId>` (from `--quote` or `blitz rounds`), so it can only ever enter
-the round you chose. It only starts if more than 8 seconds are left before that round's window opens; if setup
-runs late and the window closes first, nothing is sent.
+There's no time to preview and confirm by hand inside pre-trade, so the `blitz` command does it for you: it
+builds the trade before the round, previews when trading opens, and **sends only if the preview is clean**
+(simulation OK, no risks, no App confirmation needed) **and the base price still applies**. It starts no send
+from a second before the round's clock shows the premium; a transaction that still lands late fills at most
+10% worse than quoted or reverts. Then it waits for settlement and claims if you won. Sending needs
+`--round <roundId>` (from `--quote` or `blitz rounds`), so it can only ever enter the round you chose. It only
+starts if more than 8 seconds are left before that round opens; if setup runs late and the base price ends
+first, nothing is sent.
 
 ```bash
 bun scripts/baw-42.ts blitz rounds                        # upcoming rounds
@@ -379,7 +385,7 @@ bun scripts/baw-42.ts blitz 1:2,4 0.5 --quote
 bun scripts/baw-42.ts blitz auto --pick 1:2,4:0.5 --budget 5 --max-rounds 2 --max-losses 1
 ```
 
-Both examples put 2 USDT on ID 1 and 0.5 on ID 4. Check each quote, both fees, the minimum
+Both examples put 2 USDT on ID 1 and 0.5 on ID 4. Check each quote, its fees, the minimum
 and the **2.5 USDT total** before confirming. The positional default is required for single rounds.
 Auto needs `--stake` per outcome unless every ID has a stake. For `all`, multiply the default by
 the outcome count each round. A new random invocation draws again, so run the explicit command
@@ -387,7 +393,8 @@ the quote printed to keep that draw.
 
 Things we learned:
 
-- Preview plus execute takes about 4–5 seconds, about half the window. A round can be missed. If so, nothing is sent.
+- Preview plus execute took about 3–5 seconds in our tests; mints landed 3–8 seconds after trading opened. A short
+  base-price window can be missed. Then nothing is sent; a mint that lands late fills at most 10% worse than quoted or reverts (gas only).
 - One Router multicall mints all picks atomically. Each swap has its own 10% floor. If one fails,
   the entire mint reverts. Only newly received winning tokens are claimed. Round net excludes gas.
 - Rounds settle about 12–16 seconds after the race ends.

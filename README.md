@@ -17,7 +17,7 @@ CLI. The skill never holds or asks for a key.
 | `scripts/baw-42.ts` | The CLI the agent runs (see below) |
 | `scripts/lib/baw42-core.ts` | Pure logic: calldata builders, slippage math, the Blitz preview gate |
 | `scripts/lib/blitz-auto.ts`, `scripts/lib/blitz-lock.ts` | Automatic Blitz: argument checks, budget and limit accounting, single-session lock and send journal |
-| `scripts/integrator.ts` | Integrator fee defaults and validation |
+| `scripts/integrator.ts` | Optional integrator fee: default (none) and validation |
 | `scripts/*.test.ts` | Offline unit tests |
 | `scripts/gen-abis.ts` | Dev tool: regenerates `references/abis.ts` from the JSON ABIs |
 | `references/` | 42 Router V2, Lens V2 and market ABIs |
@@ -30,9 +30,17 @@ CLI. The skill never holds or asks for a key.
 `buy`, `sell`, `claim` and `approve` it **only prints** the `baw contract-call preview` commands; the user
 (or their agent, after asking the user) runs the preview and execute. Only `blitz … --yes` (one round) and
 `blitz auto … --live` (round after round, within a required loss budget and round/losing-streak limits)
-execute on their own, behind a strict preview check, because Blitz windows last 10 seconds.
+execute on their own, behind a strict preview check, because Blitz's base-price window lasts only seconds.
+Blitz mints use **fast send** by default (connections to Binance opened before trading opens, previews sent
+just before it) to land earlier; `--no-fast` turns it off. Ordinary `buy`/`sell` use it, and send on their
+own, only when the user asks for `--fast --yes`. See "Fast send" in `SKILL.md`.
 
 ### Blitz picks and costs
+
+`SKILL.md` explains how a Blitz (Token Race) round works and the risks. The skill sends only at the
+pre-trade base price: it reads each round's price clock from the chain and starts nothing from a second before
+the base price ends. A late transaction reverts if buying has closed or the price has moved past its 10%
+slippage floor. Buying all three outcomes seeds the round. For points, see [docs.42.space](https://docs.42.space).
 
 `blitz 1:2,4 0.5 --quote` quotes 2 USDT on token 1 and 0.5 on token 4, entered as one atomic Router
 multicall. The printed command pins both `--round` and `--market` because round IDs restart daily.
@@ -60,7 +68,7 @@ Manual trades accept one ID, a list (`8,16`), or `all` on one market. Random pic
 `sell <market> 8:100,16:all` sells 100 OT of 8 and the sellable balance of 16. Sell amounts default
 to the full holding and round down to 0.01 OT. `sell <market> all` skips holdings below one tick or below the requested amount.
 
-Review each quote, both fees and the totals. If needed, approve the exact buy total or each short
+Review each quote, its fees and the totals. If needed, approve the exact buy total or each short
 sell token's exact amount. Preview and confirm each approval separately and wait for it to mine.
 Then preview and confirm one Router transaction. Multiple swaps use an atomic multicall with a
 separate minimum per outcome. If one fails, all swaps revert.
@@ -71,7 +79,7 @@ separate minimum per outcome. If one fails, all swaps revert.
 |---|---|
 | [Bun](https://bun.sh) 1.3+ | Runs the TypeScript script |
 | `viem` (exact version pinned in `package.json` / `bun.lock`) | ABI encoding and read-only RPC calls |
-| `baw` CLI, `@binance/agentic-wallet` 1.12.0 (Node 18+) | The Agentic Wallet: preview, sign, broadcast |
+| `baw` CLI, `@binance/agentic-wallet` 1.13.3 (Node 18+) | The Agentic Wallet: preview, sign, broadcast |
 | The `binance-agentic-wallet` skill (for agents) | How to sign in and use `baw` |
 
 No root access, no key material, no telemetry. The only files written are `blitz auto`'s lock and journal,
@@ -83,16 +91,18 @@ lock checks (argument arrays, no shell).
 - **Prices move with every trade.** Each outcome is priced on a bonding curve. Price is not probability.
 - **Slippage is your floor.** Every trade sets a minimum amount out (default 5%, Blitz 10%); past it, the
   transaction reverts instead of filling worse.
-- **Selling early costs more than the fee.** Sells before resolution pay a dynamic redeem tax. In testing,
-  a 1 USDT buy sold straight back returned 0.76 USDT.
-- **Fees.** Each buy and sell pays 42's protocol fee (about 1%) plus a **0.40% integrator fee** to the
-  integrator Binance Agentic Wallet trades use. Every quote prints both. Override with
-  `INTEGRATOR_ADDRESS` / `INTEGRATOR_FEE_BPS` in `.env` (`INTEGRATOR_FEE_BPS=0` turns it off).
+- **Selling early can cost far more than the fee.** Sells before resolution pay a redeem tax that is small
+  for most of a market's life and rises steeply late in it (the "kink"), up to most of the position's value.
+  Every buy prints what selling straight back would return, and warns when that loses 10% or more.
+- **Fees.** Each buy and sell pays only 42's protocol fee (about 1%); the skill adds no integrator fee by
+  default. Every quote prints the fee. An integrator fee can be added with `INTEGRATOR_ADDRESS` /
+  `INTEGRATOR_FEE_BPS` in `.env`.
 - **Use a small wallet.** Developer Mode, which 42 trades need, is refused above Binance's balance cap anyway.
 
 Nothing here is investment advice. Read the **Known limitations** and **Disclaimer** sections in
-[`SKILL.md`](SKILL.md) before trading. 42.space's [Terms of Use](https://docs.42.space/legal/terms-of-use)
-apply to every trade, including its list of restricted countries.
+[`SKILL.md`](SKILL.md) before trading. Trading is subject to 42.space's
+[Terms of Use](https://docs.42.space/legal/terms-of-use); the skill asks the user to agree to them before
+their first trade, and refuses to trade until they have.
 
 ## Environment
 
@@ -101,8 +111,8 @@ All optional. Copy `.env.example` to `.env`.
 | Variable | Default | Notes |
 |---|---|---|
 | `BSC_RPC` | `https://bsc-dataseed.bnbchain.org` | A private RPC is better for heavy use. Must be `https://` (plain `http://` only for localhost) |
-| `INTEGRATOR_ADDRESS` | Binance's integrator | Address that receives the integrator fee |
-| `INTEGRATOR_FEE_BPS` | `40` | Whole basis points, 0–1000 (100 = 1%) |
+| `INTEGRATOR_ADDRESS` | none | Address that receives an optional integrator fee |
+| `INTEGRATOR_FEE_BPS` | `0` | Whole basis points, 0–1000 (100 = 1%); above 0 needs `INTEGRATOR_ADDRESS` |
 
 ## Development
 

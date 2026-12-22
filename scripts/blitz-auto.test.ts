@@ -1,10 +1,11 @@
+import { probes } from "./blitz-probes.fixture.ts";
 import { afterEach, expect, test, mock, spyOn } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, rmdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAddress, type Address } from "viem";
 import { cmdBlitz, marketOutcomesRetry, runAuto, withAutoLock, type AutoDeps } from "./baw-42.ts";
-import { parseAuto, parsePicks, selectLegs, Session, safeToClaim } from "./lib/blitz-auto.ts";
+import { blitzSchedule, blitzWindow, parseAuto, parsePicks, selectLegs, Session, safeToClaim } from "./lib/blitz-auto.ts";
 import { lockWallet } from "./lib/blitz-lock.ts";
 import { claimCalldata, ROUTER, USDT } from "./lib/baw42-core.ts";
 
@@ -45,14 +46,14 @@ function fixture(dir = tempDir(), reconciled = false, start = 0) {
   const calls: string[] = [];
   const rounds = Array.from({ length: 8 }, (_, i) => ({
     roundId: i, marketAddress: ("0x" + String(i + 2).repeat(40)) as Address,
-    tradingStart: start + 20 + i * 37, tradingEnd: start + 30 + i * 37, raceEnd: start + 50 + i * 37,
+    tradingStart: start + 20 + i * 37, raceStart: start + 30 + i * 37, tradingEnd: start + 30 + i * 37, raceEnd: start + 50 + i * 37,
   }));
   const wins = new Set<number>();
   let signal = () => {};
   let claiming = false;
   let balance = 100n * unit;
   const deps: AutoDeps = {
-    journal: lockWallet(wallet, dir, reconciled, undefined, undefined, undefined, now), ownsLock: () => true, now, sleep: async n => { ms += n; },
+    journal: lockWallet(wallet, dir, reconciled, undefined, undefined, undefined, now), ownsLock: () => true, now, nowMs: () => ms, sleep: async n => { ms += n; },
     signals(handler) { signal = handler; return () => {}; },
     exit: () => { throw new Error("exit"); },
     emit: event => events.push({ ...event, time: now() }),
@@ -73,6 +74,7 @@ function fixture(dir = tempDir(), reconciled = false, start = 0) {
     },
     simulateClaim: async () => 2n * unit,
     simPayout: async () => 0n,
+    priceSchedule: async (_, __, r) => probes(r),
     quoteMint: async () => ({ priceBefore: unit, priceAfter: unit, otOut: unit, fee: 0n, integratorFee: 0n }),
     autoReceipt: async () => "success",
     baw: async a => {
@@ -100,7 +102,7 @@ test("dry run previews only in-window and charges simulated losses", async () =>
   const f = fixture();
   expect(await f.run(parseAuto(args))).toMatchObject({ lost: 2, netPnL: "-2", reason: "losing streak" });
   expect(f.calls).toEqual(["preview", "preview"]);
-  expect(f.events.filter(x => x.event === "preview").map(x => x.time)).toEqual([21, 58]);
+  expect(f.events.filter(x => x.event === "preview").map(x => x.time)).toEqual([20, 57]);
 });
 
 test("pending stakes count at equality and stop the next entry", async () => {
@@ -190,6 +192,7 @@ test("claim crossing margin is deferred to sweep and never executes near mint", 
   const f = fixture();
   f.wins.add(0);
   f.rounds[2]!.tradingStart = 82;
+  f.rounds[2]!.raceStart = 92;
   f.rounds[2]!.tradingEnd = 92;
   const baw = f.deps.baw;
   f.deps.baw = async a => {
@@ -218,7 +221,7 @@ test("first signal finishes send then sweeps, second exits with recovery", async
   const g = fixture();
   g.deps.autoReceipt = async () => { g.signal(); return "success"; };
   const sleep = g.deps.sleep;
-  g.deps.sleep = async n => { if (g.calls.length) g.signal(); await sleep(n); };
+  g.deps.sleep = async n => { if (g.calls.includes("execute")) g.signal(); await sleep(n); };
   await expect(g.run()).rejects.toThrow("exit");
   expect(g.events.at(-1).pending).toHaveLength(1);
 });
@@ -252,7 +255,9 @@ test("unclean preview blocks even a live session", async () => {
     return p;
   };
   expect(await f.run()).toMatchObject({ entered: 0, skipped: 1 });
-  expect(f.calls).toEqual(["preview", "preview", "preview"]);
+  expect(f.calls).toEqual(Array(34).fill("preview"));
+  expect(f.events.filter(e => e.event === "preview")).toMatchObject([{ clean: false, previews: 34 }]);
+  expect(f.events.find(e => e.event === "skipped").reason).toBe("no clean preview before the cutoff");
 });
 
 test("stalled settlement expires and still allows a later winner to claim", async () => {
@@ -475,8 +480,10 @@ test("known rejection skips the round and reverted receipt resolves the intent",
   const { baw } = f.deps;
   let executions = 0;
   f.deps.baw = async a => {
-    if (a[1] === "execute" && ++executions === 1)
+    if (a[1] === "execute" && ++executions === 1) {
+      await f.deps.sleep(9000); // No time for another attempt.
       return { success: false, error: { code: 351802 } };
+    }
     return baw(a);
   };
   f.deps.autoReceipt = async () => executions === 2 ? "reverted" : "success";
@@ -759,7 +766,7 @@ test("a late carried winner can be claimed before the next entry uses its budget
   const f = await crashAfterMint();
   await f.deps.sleep(1850000);
   f.wins.add(0);
-  Object.assign(f.rounds[1]!, { tradingStart: 1870, tradingEnd: 1880, raceEnd: 1900 });
+  Object.assign(f.rounds[1]!, { tradingStart: 1870, raceStart: 1880, tradingEnd: 1880, raceEnd: 1900 });
   const outcomes = spyOn(f.deps, "outcomes");
   expect(await f.run({ budget: unit, maxRounds: 1 })).toMatchObject({ entered: 1, totalClaimed: "0", netLoss: "1" });
   expect(outcomes.mock.calls[0]).toEqual([f.rounds[0]!.marketAddress, undefined]);
@@ -1008,6 +1015,7 @@ test("all claims only the winning delta even when payout below cost trips the lo
     return baw(a);
   };
   f.rounds[1]!.tradingStart = 100;
+  f.rounds[1]!.raceStart = 110;
   f.rounds[1]!.tradingEnd = 110;
   f.rounds[1]!.raceEnd = 140;
   expect(await f.run({ pick: parsePicks("all", "1"), maxLosses: 1, budget: 6n * unit }))
@@ -1015,8 +1023,9 @@ test("all claims only the winning delta even when payout below cost trips the lo
   expect(previews).toHaveLength(2);
   expect(previews[1]).toBe(claimCalldata(wallet, 1n, unit));
   expect(f.events.find(e => e.event === "settled")).toMatchObject({
-    win: false, winningToken: "1", picked: ["0", "1", "4"], cost: "3", expectedPayout: "2",
+    win: false, pickWon: true, winningToken: "1", picked: ["0", "1", "4"], cost: "3", expectedPayout: "2",
   });
+  expect(f.events.find(e => e.event === "quote").seeds).toBe(true);
   expect(f.events.find(e => e.event === "quote").legs).toHaveLength(3);
   f.deps.journal.release();
   const restored = fixture(f.dir);
@@ -1171,7 +1180,7 @@ test("expired session on preview never sends or counts a skip or loss", async ()
     return a[1] === "status" ? { success: true, data: { status: "DISCONNECTED" } } : { success: false };
   };
   expect(await f.run()).toMatchObject({ reason: "session_expired", skipped: 0, lost: 0, entered: 0 });
-  expect(f.calls).toEqual(["preview", "status"]);
+  expect(f.calls).toEqual([...Array(34).fill("preview"), "status"]);
   expect(f.events.find(e => e.event === "stop").message).toBe("Binance Agentic Wallet session ended; sign in again, then restart");
 });
 
@@ -1353,4 +1362,294 @@ test("reconciling an unresolved send keeps its round when another market reuses 
   f.rounds[0]!.roundId = 10;
   expect(await f.run({ maxRounds: 1 })).toMatchObject({ entered: 1 });
   expect(f.deps.journal.entered.map(r => [r.roundId, r.market])).toEqual([["10", wallet], ["10", f.rounds[0]!.marketAddress]]);
+});
+
+const timing = { tradingStart: 100, raceStart: 110, tradingEnd: 110, raceEnd: 130 };
+for (const rise of [5, 10]) {
+  test(`Blitz derives the cutoff from a rise at +${rise}s`, () => {
+    const round = rise === 5 ? { ...timing, raceStart: 109, tradingEnd: 112 } : timing;
+    const { basePrice, baseEnd } = blitzSchedule(round, probes(round, rise));
+    expect(basePrice).toBe(unit / 10n);
+    expect(baseEnd).toBe(100 + rise);
+    expect(blitzWindow(round, baseEnd)).toMatchObject({
+      entryStart: 100, entryEnd: 99 + rise, usable: true, hasLive: rise === 5,
+    });
+  });
+}
+
+test("Blitz rejects invalid timestamps and incomplete or untrusted clocks", () => {
+  expect(() => blitzWindow({ tradingStart: 100, tradingEnd: 110, raceEnd: 130 }, 105)).toThrow("raceStart");
+  for (const raceStart of [100, 107.5, 113, NaN]) {
+    expect(() => blitzWindow({ ...timing, raceStart }, 105)).toThrow("raceStart");
+  }
+  const flat = probes(timing);
+  const last = flat.length - 1; // index 0 is the second before trading opens, last is the race's last second
+  for (const index of [0, 1, 4, 10, last]) {
+    expect(() => blitzSchedule(timing, flat.filter((_, i) => i !== index))).toThrow("missing");
+    expect(() => blitzSchedule(timing, flat.map((p, i) => i === index ? { ...p, price: 0n } : p))).toThrow("non-positive");
+  }
+  flat[4]!.price--;
+  expect(() => blitzSchedule(timing, flat)).toThrow("fell");
+  flat[4]!.price++;
+  const finalPrice = flat[last]!.price;
+  flat[last]!.price = flat[1]!.price;
+  expect(() => blitzSchedule(timing, flat)).toThrow("ignored");
+  flat[last]!.price = flat[1]!.price - 1n; // lower at the end: also untrustworthy
+  expect(() => blitzSchedule(timing, flat)).toThrow("ignored");
+  flat[last]!.price = finalPrice;
+});
+
+test("Blitz refuses a round that already opens above the price before it", () => {
+  // Every trading second at a premium that rises later, but the second before opening is cheaper.
+  const premiumOpen = probes(timing, 0).map((p, i) => i === 0 ? p : { ...p, price: p.price + (p.t >= 105 ? 10n ** 16n : 0n) });
+  expect(() => blitzSchedule(timing, premiumOpen)).toThrow("cannot identify the base price");
+});
+
+test("auto skips an RPC error and uses the next round", async () => {
+  const f = fixture();
+  f.deps.priceSchedule = async (market, _, r) => {
+    if (market === f.rounds[0]!.marketAddress) throw Error("unsupported");
+    return probes(r);
+  };
+  await f.run({ maxRounds: 1 });
+  expect(f.events.find(e => e.event === "skipped").reason).toContain("block overrides");
+  expect(f.events.find(e => e.event === "quote")).toMatchObject({ roundId: "1", baseEnd: 67 });
+});
+
+test("auto distinguishes missing raceStart from an empty base-price window", async () => {
+  const f = fixture();
+  Object.assign(f.rounds[0]!, { raceStart: undefined });
+  f.deps.priceSchedule = async (m, _, r) => probes(r, m === f.rounds[1]!.marketAddress ? 1 : 10);
+  await f.run({ maxRounds: 1 });
+  expect(f.events.filter(e => e.event === "skipped").map(e => e.reason))
+    .toEqual(["Invalid Blitz round", "no base-price window"]);
+});
+
+test("auto skips a clean preview at the exclusive cutoff and omits seeds for partial coverage", async () => {
+  const f = fixture();
+  const { baw, outcomes } = f.deps;
+  f.deps.priceSchedule = async (_, __, r) => probes(r, 5);
+  f.deps.outcomes = async m => ({ ...(await outcomes(m))!, outcomes: options });
+  for (const r of f.rounds) {
+    r.raceStart = r.tradingStart + 7;
+    r.tradingEnd = r.tradingStart + 12;
+    r.raceEnd = r.tradingStart + 42;
+  }
+  f.deps.baw = async args => {
+    if (args[1] === "preview") await f.deps.sleep(5000);
+    return baw(args);
+  };
+  await f.run();
+  expect(f.calls).toEqual(["preview", "preview", "preview"]);
+  expect(f.events.find(e => e.event === "preview")).toMatchObject({ time: 24, clean: false });
+  expect(f.events.find(e => e.event === "quote")).not.toHaveProperty("seeds");
+});
+
+test("auto measures the winning mint and broadcast before waiting for the receipt", async () => {
+  const f = fixture();
+  const { baw, nowMs, sleep } = f.deps;
+  const times: number[] = [];
+  f.deps.baw = async args => {
+    times.push(nowMs());
+    await sleep(args[1] === "preview" ? 1250 : 450);
+    return baw(args);
+  };
+  f.deps.autoReceipt = async () => { await sleep(3000); return "success"; };
+  await f.run({ maxRounds: 1 });
+  expect(times).toEqual([19000, 20250]);
+  expect(f.events.find(e => e.event === "sent")).toMatchObject({
+    action: "mint", previewMs: 1250, executeMs: 450, fast: "cold", broadcastAt: 0.7, previews: 1,
+  });
+});
+
+test("auto rejects a clean mint if recording intent consumes the last millisecond", async () => {
+  const f = fixture();
+  f.deps.upcomingRounds = async () => f.rounds.slice(0, 1);
+  const { baw, sleep, journal } = f.deps;
+  f.deps.baw = async args => {
+    if (args[1] === "preview") await sleep(9999);
+    return baw(args);
+  };
+  const begin = journal.begin;
+  journal.begin = (...args) => {
+    begin(...args);
+    void sleep(1);
+  };
+  const finish = mock(journal.finish);
+  journal.finish = finish;
+  expect(await f.run()).toMatchObject({ entered: 0, skipped: 1 });
+  expect(f.calls).toEqual(["preview"]);
+  expect(finish).toHaveBeenCalledWith("rejected");
+});
+
+for (const failureFirst of [true, false]) {
+  test(`auto checks wallet status when a preview fails ${failureFirst ? "before" : "after"} the clean winner`, async () => {
+    const f = fixture();
+    const { baw } = f.deps;
+    let previews = 0, checks = 0;
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    f.deps.baw = async (a, timeout) => {
+      if (a[1] === "preview") {
+        expect(timeout).toBe(5000);
+        if (++previews === 1) {
+          await waiting;
+          if (!failureFirst) throw new Error("preview timed out");
+          return { success: false, error: { code: 401 } };
+        }
+        if (failureFirst) {
+          release();
+          await new Promise<void>(resolve => setImmediate(resolve));
+        }
+      } else if (a[1] === "execute") {
+        expect(timeout).toBeUndefined();
+        release();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      } else if (a[1] === "status") checks++;
+      return baw(a);
+    };
+    expect(await f.run({ maxRounds: 1 })).toMatchObject({ entered: 1 });
+    expect(previews).toBe(2);
+    expect(checks).toBe(1);
+    expect(f.calls).toEqual(["preview", "execute"]);
+  });
+}
+
+test("auto counts two hanging previews against the next burst after rejection", async () => {
+  const f = fixture();
+  f.deps.upcomingRounds = async () => f.rounds.slice(0, 1);
+  const { baw } = f.deps;
+  let previews = 0, executes = 0;
+  const inputs = new Set<string>();
+  f.deps.baw = async a => {
+    if (a[1] === "preview") inputs.add(a.at(-1)!);
+    if (a[1] === "preview" && ++previews !== 3) return new Promise(() => {});
+    if (a[1] === "execute") {
+      executes++;
+      return { success: false, error: { code: 351802 } };
+    }
+    return baw(a);
+  };
+  expect(await f.run()).toMatchObject({ entered: 0, skipped: 1 });
+  expect(previews).toBe(4);
+  expect(inputs.size).toBe(4);
+  expect(executes).toBe(1);
+  expect(f.events.find(e => e.event === "skipped").reason).toBe("no clean preview before the cutoff");
+});
+
+test("auto gets a fresh clean preview per attempt and stops at three pre-broadcast rejections", async () => {
+  const f = fixture();
+  f.deps.upcomingRounds = async () => f.rounds.slice(0, 1);
+  const { baw } = f.deps;
+  f.deps.baw = async a => {
+    const response = await baw(a);
+    return a[1] === "execute" ? { success: false, error: { code: 351802 } } : response;
+  };
+  expect(await f.run()).toMatchObject({ entered: 0, skipped: 1 });
+  expect(f.calls).toEqual(Array(3).fill(["preview", "execute"]).flat());
+  expect(f.events.find(e => e.event === "skipped").reason).toBe("three executes rejected before broadcast");
+});
+
+for (const delay of [3999, 4500]) {
+  test(`auto premium round with Live phase and a clean preview at +${delay}ms`, async () => {
+    const f = fixture();
+    const r = f.rounds[0]!;
+    const t = r.tradingStart;
+    Object.assign(r, { raceStart: t + 7, tradingEnd: t + 12, raceEnd: t + 42 });
+    f.deps.upcomingRounds = async () => [r];
+    f.deps.priceSchedule = async (_, __, round) => probes(round, 5);
+    const { baw, nowMs, sleep } = f.deps;
+    const starts: number[] = [], executes: number[] = [];
+    f.deps.baw = async a => {
+      if (a[1] === "preview") {
+        starts.push(nowMs());
+        await sleep(delay + 1000);
+      }
+      if (a[1] === "execute") executes.push(nowMs());
+      return baw(a);
+    };
+    const summary = await f.run({ maxRounds: 1 });
+    expect(starts).toEqual([t * 1000 - 1000]);
+    expect(f.events.find(e => e.event === "quote").baseEnd).toBe(t + 5);
+    expect(executes).toEqual(delay < 4000 ? [t * 1000 + delay] : []);
+    if (delay >= 4000) {
+      expect(summary).toMatchObject({ entered: 0, skipped: 1 });
+      expect(f.events.find(e => e.event === "skipped").reason).toBe("no clean preview before the cutoff");
+    }
+  });
+}
+
+test("auto warms four handles at -3s, tops up and executes once on a pre-spawned handle", async () => {
+  const f = fixture();
+  const spawned: number[] = [], discarded: number[] = [];
+  const sent: unknown[] = [];
+  const { baw, nowMs } = f.deps;
+  f.deps.warm = () => {
+    const id = spawned.push(nowMs());
+    return {
+      alive: () => true,
+      async send(args, timeout) {
+        sent.push([id, args[1], nowMs(), timeout]);
+        return baw(args);
+      },
+      discard() { discarded.push(id); },
+    };
+  };
+  await f.run({ maxRounds: 1 });
+  expect(spawned).toEqual([17000, 17000, 17000, 17000, 19800]);
+  expect(sent).toEqual([[2, "preview", 19800, 5000], [1, "execute", 20000, undefined]]);
+  expect(discarded).toEqual([3, 4, 5]);
+  expect(f.calls).toEqual(["preview", "execute"]);
+  expect(f.events.find(e => e.event === "sent").fast).toBe("warm");
+});
+
+test("auto --no-fast warns once and keeps the original start", async () => {
+  const f = fixture();
+  const { baw, nowMs } = f.deps;
+  const times: number[] = [];
+  f.deps.baw = a => { times.push(nowMs()); return baw(a); };
+  await f.run(parseAuto([...args, "--live", "--confirm-budget", "3", "--no-fast"]));
+  expect(times[0]).toBe(20000);
+  expect(f.events.filter(e => e.event === "warning" && e.message.startsWith("Fast send is off:"))).toHaveLength(1);
+  expect(f.events.find(e => e.event === "sent").fast).toBe("off");
+});
+
+test("auto skips an early clean preview if the wait for open resumes past entryEnd", async () => {
+  const f = fixture();
+  const { sleep, nowMs, baw } = f.deps;
+  const calls: string[] = [];
+  f.deps.sleep = ms => sleep(ms + (nowMs() === 19800 && ms === 200 ? 9001 : 0));
+  f.deps.warm = () => ({
+    alive: () => true, discard() {},
+    async send(args) {
+      calls.push(args[1] + "@" + nowMs());
+      return baw(args);
+    },
+  });
+  // A skipped round doesn't count toward maxRounds. Let the next one finish normally.
+  await f.run({ maxRounds: 1 });
+  expect(calls).toEqual(["preview@19800", "preview@56800", "execute@57000"]);
+  expect(f.calls).toEqual(["preview", "preview", "execute"]);
+  expect(f.events.some(e => e.event === "preview" && e.clean && e.time === 29)).toBe(true);
+});
+
+test("auto executes once after cached pre-open mint failures", async () => {
+  const f = fixture();
+  const { baw, nowMs } = f.deps;
+  const failed = new Set<string>();
+  const inputs: string[] = [];
+  f.deps.baw = async args => {
+    if (args[1] === "preview") {
+      const data = args.at(-1)!;
+      inputs.push(data);
+      if (nowMs() < f.rounds[0]!.tradingStart * 1000) failed.add(data);
+      if (failed.has(data)) return { success: false, error: { code: 351805 } };
+    }
+    return baw(args);
+  };
+  expect(await f.run({ maxRounds: 1 })).toMatchObject({ entered: 1, skipped: 0 });
+  expect(failed.size).toBeGreaterThan(0);
+  expect(inputs.length).toBe(failed.size + 1);
+  expect(new Set(inputs).size).toBe(inputs.length);
+  expect(f.calls).toEqual(["preview", "execute"]);
 });

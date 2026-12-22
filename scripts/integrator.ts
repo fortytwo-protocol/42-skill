@@ -5,16 +5,17 @@
 // `integrator`. The fee is taken out of the amount sent in (buy) or the proceeds (sell),
 // on top of 42's own protocol fee.
 //
-// Defaults: the integrator Binance Agentic Wallet trades use, at 40 bps (0.40%).
-// Users may override both in .env:
-//   INTEGRATOR_ADDRESS  any address; unset or empty = the default below
-//   INTEGRATOR_FEE_BPS  whole number, 0..1000 bps (MAX_INTEGRATOR_FEE_BPS, 10000 = 100%); unset or empty = default
-// INTEGRATOR_FEE_BPS=0 turns the fee off.
+// Default: no integrator (zero address, 0 bps), so users pay only 42's protocol fee.
+// The router accepts this (checked on BSC, 2026-12-21: RouterInvalidIntegrator only fires for a
+// zero address with a fee above 0). An integrator can opt in through .env:
+//   INTEGRATOR_ADDRESS  any address; unset or empty = none (zero address)
+//   INTEGRATOR_FEE_BPS  whole number, 0..1000 bps (MAX_INTEGRATOR_FEE_BPS = 10%; 10000 bps would be 100%); unset or empty = 0
+// A fee above 0 needs a non-zero INTEGRATOR_ADDRESS.
 
 import { getAddress, isAddress, zeroAddress, type Address } from "viem";
 
-export const DEFAULT_INTEGRATOR_ADDRESS: Address = getAddress("0x75145ebaf0568f22bace4052bc18422686ce0524");
-export const DEFAULT_INTEGRATOR_FEE_BPS = 40n;
+export const DEFAULT_INTEGRATOR_ADDRESS: Address = zeroAddress;
+export const DEFAULT_INTEGRATOR_FEE_BPS = 0n;
 // Router V2 MAXIMUM_INTEGRATOR_FEE_BPS (read on-chain); larger values revert with RouterIntegratorFeeTooHigh
 export const MAX_INTEGRATOR_FEE_BPS = 1000n;
 
@@ -39,5 +40,6 @@ export function loadIntegrator(env: Record<string, string | undefined> = process
 }
 
 export function describeIntegrator({ integratorAddress, integratorFeeBps }: IntegratorConfig): string {
+  if (integratorFeeBps === 0n && integratorAddress === zeroAddress) return "none";
   return `${integratorAddress} at ${integratorFeeBps} bps (${(Number(integratorFeeBps) / 100).toFixed(2)}%)`;
 }

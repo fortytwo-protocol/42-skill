@@ -1,6 +1,6 @@
 # AGENTS.md
 
-42.space trading skill for the Binance Agentic Wallet: builds 42 Router V2 transactions on BSC and hands
+42.space trading skill (published as `42-skill`) for the Binance Agentic Wallet: builds 42 Router V2 transactions on BSC and hands
 them to the `baw` CLI to preview/execute. Packaged for Binance's security review and skills hub.
 `SKILL.md` is the skill itself (for agents *using* it); this file is for agents *working on* the repo.
 
@@ -26,8 +26,8 @@ them to the `baw` CLI to preview/execute. Packaged for Binance's security review
 - Every market must pass `Router.isMarketVersion` before a transaction is built for it.
 - No new network destinations, telemetry or file writes without updating `SECURITY.md`.
 - Dependencies are pinned to exact versions; CI actions are pinned to commit SHAs.
-- Integrator default: Binance's integrator, 40 bps (confirmed from on-chain Agentic Wallet trades, 2026-12).
-  The fee is a per-call argument, not a contract setting; changing the default changes what users pay.
+- Integrator default: none (zero address, 0 bps), so users pay only 42's protocol fee. The fee is a per-call
+  argument, not a contract setting; changing the default changes what users pay.
 - Docs: no promotion of any asset, no personal wallet addresses (Binance skills-hub rules).
   Keep `SKILL.md`, `SECURITY.md`, `README.md` in step with code changes.
 

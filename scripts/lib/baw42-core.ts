@@ -89,11 +89,15 @@ export function mintCalldata(
 }
 
 export function multiMintCalldata(market: Address, wallet: Address,
-  legs: readonly { token: bigint; stake: bigint; otOut: bigint; minOut: bigint }[], integrator: IntegratorConfig): Hex {
+  legs: readonly { token: bigint; stake: bigint; otOut: bigint; minOut: bigint }[], integrator: IntegratorConfig,
+  minOutOffset = 0n): Hex {
+  if (minOutOffset < 0n || minOutOffset >= 1_000_000n) throw new Error("Invalid mint minOut offset");
   if (!legs.length || new Set(legs.map(l => l.token)).size !== legs.length) throw new Error("Invalid mint legs");
+  // The offset only makes each Binance preview unique; it must never remove a leg's slippage floor.
+  if (legs.some(l => l.minOut <= minOutOffset)) throw new Error("Invalid mint minOut offset");
   const calls = legs.map(({ token, stake, otOut, minOut }) => ({
     allowFailure: false,
-    callData: mintCalldata(market, wallet, token, stake, otOut, minOut, Number(fmt(stake)), integrator),
+    callData: mintCalldata(market, wallet, token, stake, otOut, minOut - minOutOffset, Number(fmt(stake)), integrator),
   }));
   return calls.length === 1 ? calls[0]!.callData :
     encodeFunctionData({ abi: routerV2Abi, functionName: "multicall", args: [calls] });
@@ -175,7 +179,9 @@ function swapCalldata(
 
 // What the simulated transaction may do to the wallet's USDT: a mint may spend at most
 // `maxUsdtOut`; a claim (maxUsdtOut = 0) must not spend any.
-export type PreviewExpectation = { wallet: Address; to: Address; maxUsdtOut: bigint; minUsdtIn?: bigint; claimToken?: bigint };
+export type PreviewExpectation = { wallet: Address; to: Address; maxUsdtOut: bigint; minUsdtIn?: bigint; claimToken?: bigint;
+  trade?: "buy" | { market: Address; amounts: ReadonlyMap<bigint, bigint> };
+};
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -284,6 +290,24 @@ export function cleanPreview(p: any, expect: PreviewExpectation): string | null 
   // Debits are judged by their largest reading. Each allowance entry is assumed to use one format for
   // both its amounts, and must pass under every format that fits both.
   const isAddr = (v: unknown): v is string => typeof v === "string" && isAddress(v);
+  const sell = typeof expect.trade === "object" ? expect.trade : undefined;
+  const remaining = new Map(sell?.amounts);
+  // A trade spends the wallet's own allowance to the Router: USDT for a buy, the sold outcome tokens for a
+  // sell. Only that may change (and only downwards: the loop below refuses any raise).
+  if (expect.trade) {
+    const token = sell ? sell.market : USDT;
+    for (const a of sim.allowanceChanges) {
+      const address = a?.tokenAddress ?? a?.contractAddress;
+      const id = a?.tokenId;
+      if (!isAddr(a?.owner) || !isAddr(a?.spender) || !isAddr(address)
+        || getAddress(a.owner) !== getAddress(expect.wallet) || getAddress(a.spender) !== getAddress(expect.to)
+        || getAddress(address) !== token
+        || (sell && id != null && !(/^\d+$/.test(String(id)) && sell.amounts.has(BigInt(String(id)))))
+        || (!sell && id != null)) {
+        return `simulation changes an allowance other than the trade's own: ${JSON.stringify(a)}`;
+      }
+    }
+  }
   let usdtOut = 0n;
   let usdtIn = 0n;
   for (const c of sim.balanceChanges) {
@@ -298,6 +322,18 @@ export function cleanPreview(p: any, expect: PreviewExpectation): string | null 
       const negative = "int" in amount ? amount.int < 0n : /^-.*[1-9]/.test(amount.dec);
       if (!negative) continue;
       if (token === NATIVE_BNB) return "simulation spends native BNB";
+      if (sell) {
+        const id = c.tokenId;
+        if (token !== sell.market || tooPrecise(amount) ||
+            !(typeof id === "string" && /^\d+$/.test(id) || Number.isSafeInteger(id)))
+          return "unexpected or unidentified outcome token debit";
+        const tokenId = BigInt(id);
+        const limit = remaining.get(tokenId);
+        const debit = -(inUnits(amount, true) ?? inUnits(amount, false)!);
+        if (limit === undefined || debit > limit) return "unexpected or excessive outcome token debit";
+        remaining.set(tokenId, limit - debit);
+        continue;
+      }
       // A claim may burn the claimed outcome token. Binance may omit the tokenId (the calldata names
       // only the winning token), but a burn that names a different token fails.
       if (expect.maxUsdtOut === 0n && token === expect.to && expect.claimToken !== undefined &&
@@ -315,7 +351,10 @@ export function cleanPreview(p: any, expect: PreviewExpectation): string | null 
       usdtIn += inUnits(amount, false) ?? largest;
     }
   }
-  // Allow a 0.01% margin for lossy JSON numbers.
+  // Ordinary trades retain exact preview digits. Only Blitz uses the JSON rounding margin.
+  if (sell && (usdtOut !== 0n || !expect.minUsdtIn || usdtIn < expect.minUsdtIn))
+    return "sell spends USDT or pays less than the minimum";
+  if (expect.trade === "buy" && usdtOut > expect.maxUsdtOut) return "buy exceeds the quoted USDT total";
   if (usdtOut * 10000n > expect.maxUsdtOut * 10001n) {
     return `simulation spends ${formatUnits(usdtOut, 18)} USDT, more than the ${fmt(expect.maxUsdtOut)} expected`;
   }

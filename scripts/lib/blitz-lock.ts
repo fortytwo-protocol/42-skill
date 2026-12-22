@@ -11,7 +11,7 @@ export function journalLegs(legs: Leg[]) {
   return legs.map(l => ({ token: String(l.token), stake: fmt(l.stake), sessionAmount: String(l.sessionAmount) }));
 }
 
-function stateDir() {
+export function stateDir() {
   const base = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
   if (!isAbsolute(base)) throw new Error("Expected an absolute state directory");
   return join(base, "42space-binance-skill");

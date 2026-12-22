@@ -8,10 +8,14 @@
 //
 // Usage: bun scripts/baw-42.ts help
 
+import { EXIT_COST_WARN_BPS, exitCostBps, parseRoundTrip, roundTripRequest } from "./lib/exit-cost.ts";
+import { acceptTerms, readTerms, termsAccepted, TERMS_URL } from "./lib/terms.ts";
+import { execFileSync } from "node:child_process";
+import { assessVersion, BawVersionError, INSTALL_BAW, latestInfo, REQUIRED_BAW_VERSION, versionFrom } from "./lib/baw-version.ts";
 import {
   BaseError,
   ContractFunctionRevertedError,
-  createPublicClient,
+  createPublicClient, decodeFunctionResult, encodeFunctionData, numberToHex,
   erc20Abi,
   formatUnits,
   getAddress,
@@ -20,8 +24,11 @@ import {
   type Address,
   type Hex,
 } from "viem";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { FAST_WARNING, fastOptions, SendPool, type Transport, type WarmHandle } from "./lib/fast-send.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { ENTRY_LEAD_SECONDS, selectBlitzRound, SWEEP_SECONDS, Session, parseAuto, parsePicks, selectLegs, type Leg, safeToClaim, type Entry } from "./lib/blitz-auto.ts";
+import { blitzSchedule, blitzTiming, type BlitzTiming, type PriceProbe, blitzWindow, ENTRY_LEAD_SECONDS, selectBlitzRound, SWEEP_SECONDS, Session, parseAuto, parsePicks, selectLegs, type Leg, safeToClaim, type Entry } from "./lib/blitz-auto.ts";
 import { journalLegs, lockWallet } from "./lib/blitz-lock.ts";
 import { bsc } from "viem/chains";
 import { lensV2Abi, marketAbi, routerV2Abi } from "../references/abis.ts";
@@ -66,20 +73,137 @@ export async function getJson(url: string, signal?: AbortSignal, timeoutMs = 10_
   return res.json();
 }
 
-async function baw(args: string[]): Promise<any> {
+function readBawVersion() {
+  return execFileSync("baw", ["--version"], { encoding: "utf8", stdio: "pipe" });
+}
+
+function readLatestVersion() {
+  return execFileSync("npm", ["view", "@binance/agentic-wallet", "version"], {
+    encoding: "utf8", stdio: "pipe", timeout: 5000, killSignal: "SIGKILL",
+  });
+}
+
+export async function checkSession(deps = { readBawVersion, readLatestVersion, run: runBaw, print: console.log }) {
+  const { level, message } = assessVersion(versionFrom(deps.readBawVersion));
+  deps.print(`${level} ${message}`);
+  // Report status independently even when the installed version needs upgrading.
+  const ready = await connected(deps.run);
+  deps.print(ready ? "OK wallet CONNECTED" : "FAIL wallet not connected. Please sign in: baw auth signin");
+  deps.print(latestInfo(versionFrom(deps.readLatestVersion)));
+  return level === "FAIL" || !ready ? 1 : 0;
+}
+
+export function guardedBaw(read: () => string, run = runBaw, warn = console.error) {
+  let cached: ReturnType<typeof assessVersion> | undefined;
+  function guard() {
+    if (!cached) {
+      cached = assessVersion(versionFrom(read));
+      if (cached.level === "WARN") warn(`WARN ${cached.message}`);
+    }
+    if (cached.level === "FAIL") throw new BawVersionError(cached.message);
+    return cached.level === "OK";
+  }
+  const call: typeof runBaw = async (...args) => {
+    guard();
+    return run(...args);
+  };
+  return { call, guard };
+}
+
+const installed = guardedBaw(readBawVersion);
+export const baw = installed.call;
+
+async function runBaw(args: string[], previewTimeoutMs?: number, exact = false): Promise<any> {
   let proc;
   try {
     proc = Bun.spawn(["baw", ...args, "--json"], { stdout: "pipe", stderr: "pipe" });
   } catch {
-    throw new Error("could not run `baw`; install it with: npm install -g @binance/agentic-wallet@1.12.0");
+    throw new Error("could not run `baw`; install it with: " + INSTALL_BAW);
   }
-  const [out, err, code] = await Promise.all([
+  return bawResult(proc, args, previewTimeoutMs, exact);
+}
+
+// Keeps a numeric `change` as its original digits (raw amounts can exceed 2^53); exponent forms stay numbers.
+export function parseExactPreview(out: string) {
+  return JSON.parse(out, (key, value, context?: { source?: string }) => {
+    if (key !== "change" || typeof value !== "number") return value;
+    // Fail closed if the runtime can't give the source digits: a rounded amount must never reach the gate.
+    if (typeof context?.source !== "string") throw new Error("exact JSON number parsing unavailable; not sending automatically");
+    return /^-?\d+(\.\d+)?$/.test(context.source) ? context.source : value;
+  });
+}
+
+export function resolveBawEntry(path = Bun.which("baw")) {
+  if (!path) throw new Error("baw not found");
+  const file = realpathSync(path);
+  if (!file.endsWith("/dist/index.js")) throw new Error("unexpected baw entry path");
+  const pkg = JSON.parse(readFileSync(resolve(dirname(file), "../package.json"), "utf8"));
+  if (pkg.name !== "@binance/agentic-wallet" || pkg.version !== REQUIRED_BAW_VERSION)
+    throw new Error("expected @binance/agentic-wallet@" + REQUIRED_BAW_VERSION);
+  return file;
+}
+
+let entry: string | null | undefined;
+function warm(): WarmHandle | undefined {
+  if (!installed.guard() || entry === null) return;
+  try {
+    entry ??= resolveBawEntry();
+  } catch (error) {
+    // A wrong or missing install won't fix itself during this run: stop trying.
+    entry = null;
+    console.error("Fast send falling back to cold baw: " + safeText(String(error), 200));
+    return;
+  }
+  try {
+    return spawnWarm(entry);
+  } catch (error) {
+    // A failed spawn may be transient: use cold baw for this call and try warm again next time.
+    console.error("Fast send using cold baw for this call: " + safeText(String(error), 200));
+  }
+}
+
+export function spawnWarm(file: string): WarmHandle {
+  const proc = Bun.spawn(["node", resolve(import.meta.dir, "lib/baw-warm.mjs"), file],
+    { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  // A synchronous confirmation prompt can delay delivery of the child's exit event.
+  const expires = performance.now() + 30_000;
+  let used = false;
+  return {
+    alive: () => !used && performance.now() < expires && proc.exitCode === null && proc.signalCode === null,
+    async send(args, timeout) {
+      if (used) throw new Error("Warm baw handle already used");
+      used = true;
+      proc.stdin.write(JSON.stringify(args) + "\n");
+      proc.stdin.end();
+      return bawResult(proc, args, timeout);
+    },
+    discard() {
+      if (used) return;
+      used = true;
+      try { proc.kill(); } catch { /* already exited */ }
+    },
+  };
+}
+
+async function bawResult(proc: Bun.Subprocess<"ignore" | "pipe", "pipe", "pipe">, args: string[], previewTimeoutMs?: number, exact = false) {
+  const output = Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const [out, err, code] = previewTimeoutMs !== undefined && args[1] === "preview"
+    ? await Promise.race([output, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("baw preview timed out"));
+        try { proc.kill("SIGKILL"); } catch { /* Child may already have exited. */ }
+      }, previewTimeoutMs);
+    })]).finally(() => clearTimeout(timer))
+    : await output;
   // baw reports most failures as {"success":false,...} JSON, so parse stdout first
   try {
+    // Keep the original digits for ordinary trades, including raw amounts above 2^53.
+    if (exact && args[1] === "preview") return parseExactPreview(out);
     return JSON.parse(out);
   } catch {
     const detail = (err.trim() || out.trim() || "no output").split("\n").slice(0, 3).join(" | ");
@@ -98,7 +222,7 @@ async function bawWallet(): Promise<Address> {
 }
 
 function previewCommand(wallet: Address, tx: Tx): string {
-  return `baw contract-call preview --binanceChainId ${BINANCE_CHAIN_ID} --from ${wallet} --to ${tx.to} --value 0 --inputData ${tx.inputData} --json`;
+  return `baw ${previewArgs(tx.inputData, { wallet, to: tx.to }).join(" ")} --json`;
 }
 
 function printTxs(wallet: Address, txs: Tx[]): void {
@@ -175,13 +299,20 @@ async function cmdWallet(): Promise<void> {
 }
 
 // Sets the Router's USDT allowance to exactly <usdt> (it replaces the current allowance, it does not add)
-async function cmdApprove(argv: string[]): Promise<void> {
-  const usdtStr = argv[0];
+function manualArgs(argv: string[]) {
+  if (argv.includes("--fast") || argv.includes("--yes"))
+    throw new Error("fast send applies to Blitz mints and to buy/sell with --fast --yes");
+  return fastOptions(argv).args;
+}
+
+export async function cmdApprove(argv: string[], deps = marketDeps): Promise<void> {
+  const args = manualArgs(argv);
+  const usdtStr = args[0];
   if (!usdtStr) throw new Error("usage: approve <usdt>   (use 0 to revoke)");
   const amount = parseUnits(usdtStr, 18);
   if (amount < 0n) throw new Error("usdt must be >= 0");
-  const wallet = await bawWallet();
-  const current = await rpc().readContract({ address: USDT, abi: erc20Abi, functionName: "allowance", args: [wallet, ROUTER] });
+  const wallet = await deps.bawWallet();
+  const current = await deps.usdtAllowance(wallet);
   console.log(`USDT allowance for the 42 Router: ${fmt(current)} -> ${usdtStr} (this replaces the current allowance)`);
   printTxs(wallet, [
     {
@@ -192,7 +323,57 @@ async function cmdApprove(argv: string[]): Promise<void> {
   ]);
 }
 
-const marketDeps = {
+async function priceSchedule(market: Address, token: bigint, round: BlitzTiming) {
+  const { tradingStart, tradingEnd, raceEnd } = blitzTiming(round);
+  const data = encodeFunctionData({ abi: lensV2Abi, functionName: "simulateMint",
+    args: [market, token, parseUnits("1", 18), true, "0x", "0x", 0n] });
+  async function probe(t: number) {
+    const result = await rpc().request({ method: "eth_call",
+      params: [{ to: LENS, data }, "latest", {}, { time: numberToHex(t) }] });
+    const [pre] = decodeFunctionResult({ abi: lensV2Abi, functionName: "simulateMint", data: result });
+    return { t, price: pre.price };
+  }
+  const probes: PriceProbe[] = [await probe(tradingStart - 1)];
+  for (let t = tradingStart; t <= tradingEnd; t += 4) {
+    const batch = Array.from({ length: Math.min(4, tradingEnd - t + 1) }, (_, i) =>
+      probe(t + i === tradingEnd ? raceEnd - 1 : t + i));
+    // Drain failed batches before auto or rounds starts another market.
+    for (const result of await Promise.allSettled(batch)) {
+      if (result.status === "rejected") throw result.reason;
+      probes.push(result.value);
+    }
+  }
+  return probes;
+}
+
+async function priceClock(read: typeof priceSchedule, market: Address, tokens: bigint[], round: BlitzTiming & { roundId: unknown }) {
+  // Bound RPC work from untrusted API timestamps.
+  if (round.tradingEnd - round.tradingStart > 60) throw new Error("Blitz trading interval exceeds probe limit (60 s)");
+  // Read every picked outcome's clock at once (each outcome has its own curve) so a slow RPC
+  // costs one batch of round trips, not one per outcome.
+  const results = await Promise.allSettled(tokens.map(token => read(market, token, round)));
+  if (results.some(r => r.status === "rejected")) {
+    throw new Error(`could not read Blitz round ${safeText(String(round.roundId), 40)}'s price clock from BSC_RPC (it must support eth_call block overrides); nothing was sent`);
+  }
+  const schedules = [];
+  let baseEnd = round.tradingEnd;
+  for (const [i, token] of tokens.entries()) {
+    const schedule = blitzSchedule(round, (results[i] as PromiseFulfilledResult<PriceProbe[]>).value);
+    baseEnd = Math.min(baseEnd, schedule.baseEnd);
+    schedules.push({ tokenId: String(token), baseEnd: schedule.baseEnd,
+      steps: schedule.steps.map(({ t, price }) => ({ t, price: formatUnits(price, 18) })),
+      raceEndPrice: formatUnits(schedule.raceEndPrice, 18) });
+  }
+  return { ...blitzWindow(round, baseEnd), schedules };
+}
+
+const baseDeps = {
+  simulateRoundTrip: async (request: ReturnType<typeof roundTripRequest>, wallet: Address) => {
+    const result = await rpc().request(request);
+    return parseRoundTrip(result, wallet);
+  },
+  warm,
+  priceSchedule,
   getJson,
   bnbBalance: (address: Address) => rpc().getBalance({ address }),
   gasPrice: () => rpc().getGasPrice(),
@@ -218,6 +399,8 @@ const marketDeps = {
   mintCalldata, sellCalldata, claimCalldata, approveSellCalldata, approveUsdtCalldata,
   get simulateRedeem() { return rpc().simulateContract; }, baw,
 };
+
+const marketDeps: Omit<typeof baseDeps, "warm"> & Transport = baseDeps;
 
 export async function cmdMarkets(args: string[], deps: Pick<typeof marketDeps, "getJson"> = marketDeps) {
   const { status, limit, category, terms } = marketOptions(args);
@@ -293,14 +476,49 @@ export async function cmdMarket(argv: string[], deps = marketDeps): Promise<void
   }
 }
 
+function tradeArgs(argv: string[]) {
+  // Auto-send needs both flags typed out; BAW_42_FAST=on alone never makes a plain --yes send.
+  const { args } = fastOptions(argv);
+  const send = args.includes("--yes");
+  if (send && !argv.includes("--fast")) throw new Error("--yes requires --fast (buy/sell --fast --yes)");
+  const accept = args.includes("--accept-exit-cost");
+  return { args: args.filter(arg => arg !== "--yes" && arg !== "--accept-exit-cost"), send, accept };
+}
+
+function exitPercent(bps: number) {
+  return (bps / 100).toFixed(2) + "%";
+}
+
+function checkExitCost(bps: number | null, accept: boolean) {
+  if (!accept && (bps === null || bps >= EXIT_COST_WARN_BPS)) {
+    throw new Error(`Refusing auto-send: exit cost is ${bps === null ? "unknown" : exitPercent(bps)}. To proceed, add --accept-exit-cost.`);
+  }
+}
+
+async function sendTrade(label: "buy" | "sell", txs: Tx[], expect: PreviewExpectation, deps: typeof marketDeps) {
+  if (txs.length > 1) {
+    printTxs(expect.wallet, txs.slice(0, -1));
+    throw new Error("Run approve first, then re-run with --fast --yes.");
+  }
+  using pool = new SendPool({
+    warm: () => deps.warm?.(),
+    baw: (args, timeout) => deps.baw(args, timeout, true),
+  }, true, false);
+  pool.prepare();
+  const result = await previewExecute(txs[0]!.inputData, expect, label, pool.run, undefined, deps.receipt);
+  console.log(`fast=${pool.mode}`);
+  if (!result.sent || result.status !== "success") throw new Error(`${label}: ${result.sent ? result.status : "not sent"}`);
+}
+
 export async function cmdBuy(argv: string[], deps = marketDeps): Promise<void> {
+  const { args, send, accept } = tradeArgs(argv);
   const integrator = loadIntegrator();
-  const market = addr(argv[0], "market");
-  const raw = manualPicks(argv[1]);
-  const fallback = argv[2];
+  const market = addr(args[0], "market");
+  const raw = manualPicks(args[1]);
+  const fallback = args[2];
   if (!fallback) throw new Error("usage: buy <market> <picks> <usdt> [slippage%]");
   const plan = parsePicks(raw, fallback, "<usdt>");
-  const slipBps = parseSlippage(argv[3], DEFAULT_SLIPPAGE_PCT);
+  const slipBps = parseSlippage(args[3], DEFAULT_SLIPPAGE_PCT);
 
   await verifyMarket(market, deps.readVersion);
   const wallet = await deps.bawWallet();
@@ -352,6 +570,19 @@ export async function cmdBuy(argv: string[], deps = marketDeps): Promise<void> {
     inputData: multi ? multiMintCalldata(market, wallet, quotes, integrator)
       : deps.mintCalldata(market, wallet, first.token, cost, first.otOut, first.minOut, Number(usdtStr), integrator),
   });
+  const request = roundTripRequest(market, wallet, cost + fees, txs.at(-1)!.inputData, quotes, integrator);
+  const trip = await deps.simulateRoundTrip(request, wallet).catch(() => null);
+  const bps = trip && exitCostBps(trip.cost, trip.back);
+  if (trip && bps !== null) {
+    console.log(`  sell straight back: ${fmt(trip.back)} USDT (${exitPercent(bps)} exit cost; includes both fees and the redeem tax)`);
+    if (bps >= EXIT_COST_WARN_BPS) console.log(`  WARNING: selling this position before the market resolves would currently lose ${exitPercent(bps)} of it (the redeem tax rises steeply late in a market). Plan to hold it to resolution.`);
+  } else {
+    console.log("  sell straight back: unknown (the RPC could not simulate it)");
+  }
+  if (send) checkExitCost(bps, accept);
+  if (send) return sendTrade("buy", txs, {
+    wallet, to: ROUTER, maxUsdtOut: cost + fees, trade: "buy",
+  }, deps);
   printTxs(wallet, txs);
   if (txs.length > 1) {
     console.log("\nNote: the buy cannot be previewed until the approval is mined. Re-run this command after it is.");
@@ -359,10 +590,11 @@ export async function cmdBuy(argv: string[], deps = marketDeps): Promise<void> {
 }
 
 export async function cmdSell(argv: string[], deps = marketDeps): Promise<void> {
+  const { args, send, accept } = tradeArgs(argv);
   const integrator = loadIntegrator();
-  const market = addr(argv[0], "market");
-  const plan = parseSellPicks(manualPicks(argv[1]), argv[2]);
-  const slipBps = parseSlippage(argv[3], DEFAULT_SLIPPAGE_PCT);
+  const market = addr(args[0], "market");
+  const plan = parseSellPicks(manualPicks(args[1]), args[2]);
+  const slipBps = parseSlippage(args[3], DEFAULT_SLIPPAGE_PCT);
 
   await verifyMarket(market, deps.readVersion);
   const wallet = await deps.bawWallet();
@@ -371,6 +603,7 @@ export async function cmdSell(argv: string[], deps = marketDeps): Promise<void> 
   const picks = plan.all ? [...names.keys()].map(token => ({ token, amount: plan.amount })) : plan.picks;
   const legs = [];
   const txs: Tx[] = [];
+  let worstExit: number | null = 0;
   let expected = 0n, minimum = 0n, fees = 0n;
   for (const pick of picks) {
     const tokenId = pick.token;
@@ -412,6 +645,11 @@ export async function cmdSell(argv: string[], deps = marketDeps): Promise<void> 
     console.log(`  price:           ${fmt(pre.price)} -> ${fmt(post.price)}`);
     console.log(`  fee:             ${fmt(quote.collateralToTreasury)} USDT protocol + ${fmt(quote.collateralToIntegrator)} USDT integrator (${describeIntegrator(integrator)})`);
 
+    const bps = exitCostBps(amount * pre.price, quote.collateralToUser * 10n ** 18n);
+    worstExit = bps === null || worstExit === null ? null : Math.max(worstExit, bps);
+    console.log(`  exit cost:       ${bps === null ? "unknown" : exitPercent(bps)} of the position's market value (fees, redeem tax and price impact)`);
+    if (bps !== null && bps >= EXIT_COST_WARN_BPS) console.log(`  WARNING: this sell loses ${exitPercent(bps)} to fees and the redeem tax.`);
+
     if (allowance < amount) {
       txs.push({
         step: `approve the 42 Router to move exactly ${fmt(amount)} ${name} (ERC-6909)`,
@@ -435,11 +673,17 @@ export async function cmdSell(argv: string[], deps = marketDeps): Promise<void> 
     inputData: multi ? multiSellCalldata(market, wallet, legs, integrator)
       : deps.sellCalldata(market, wallet, first.token, first.amount, first.minOut, integrator),
   });
+  if (send) checkExitCost(worstExit, accept);
+  if (send) return sendTrade("sell", txs, {
+    wallet, to: ROUTER, maxUsdtOut: 0n, minUsdtIn: minimum,
+    trade: { market, amounts: new Map(legs.map(leg => [leg.token, leg.amount])) },
+  }, deps);
   printTxs(wallet, txs);
   if (txs.length > 1) console.log("\nNote: the sell cannot be previewed until the approval(s) are mined.");
 }
 
-export async function cmdClaim(argv: string[], deps = marketDeps): Promise<void> {
+export async function cmdClaim(input: string[], deps = marketDeps): Promise<void> {
+  const argv = manualArgs(input);
   if (argv[0] !== "all") {
     await claimOne(addr(argv[0], "market"), deps);
     return;
@@ -504,13 +748,22 @@ async function upcomingRounds(): Promise<any[]> {
 async function cmdBlitzRounds(deps: typeof marketDeps): Promise<void> {
   const rounds = (await deps.upcomingRounds()).slice(0, 5);
   for (const r of rounds) {
-    if (![r.tradingStart, r.tradingEnd].every(Number.isSafeInteger)) continue;
+    let timing;
+    try { timing = blitzTiming(r); } catch { continue; }
+    const { tradingStart: baseStart, raceStart, tradingEnd, raceEnd } = timing;
     let market = "?";
-    try { if (r.marketAddress != null) market = addr(r.marketAddress, "market"); } catch {}
     const symbols = Array.isArray(r.symbols) ? r.symbols.map((x: unknown) => safeText(x)).join(" / ") : "?";
-    const start = new Date(r.tradingStart * 1000).toISOString().slice(11, 19);
-    const end = new Date(r.tradingEnd * 1000).toISOString().slice(11, 19);
-    console.log(`round ${safeText(String(r.roundId), 40)}  ${market}  trading ${start}-${end} UTC (in ${r.tradingStart - now()}s)  ${symbols}`);
+    const utc = (seconds: number) => new Date((seconds % 86400) * 1000).toISOString().slice(11, 19);
+    let clock = "clock unavailable";
+    try {
+      const address = addr(r.marketAddress, "market");
+      market = address;
+      const { outcomes } = await deps.marketOutcomes(address);
+      const { baseEnd } = await priceClock(deps.priceSchedule, address, [parseTokenId(outcomes[0]?.tokenId)], r);
+      clock = `base ${utc(baseStart)}-${utc(baseEnd)} (first outcome; --quote checks your picks)`;
+    } catch { /* Still show the API phases. */ }
+    const live = raceStart < tradingEnd ? `  live -${utc(tradingEnd)}` : "";
+    console.log(`round ${safeText(String(r.roundId), 40)}  ${market}  ${clock}  race starts ${utc(raceStart)}${live}  race ends ${utc(raceEnd)} UTC (in ${baseStart - now()}s)  ${symbols}`);
   }
 }
 
@@ -527,15 +780,102 @@ async function receiptStatus(hash: Hex) {
   return (await rpc().waitForTransactionReceipt({ hash, timeout: 120_000 })).status;
 }
 
+function previewArgs(data: Hex, expect: Pick<PreviewExpectation, "wallet" | "to">) {
+  return ["contract-call", "preview", "--binanceChainId", BINANCE_CHAIN_ID, "--from", expect.wallet,
+    "--to", expect.to, "--value", "0", "--inputData", data];
+}
+
+const BURST_PREVIEW_TIMEOUT_MS = 5000;
+const NO_CLEAN_PREVIEW = "no clean preview before the cutoff";
+const THREE_REJECTIONS = "three executes rejected before broadcast";
+type PreviewHit = { preview: unknown; arrived: number; previewMs: number; previews: number };
+type ExecuteTiming = { executeMs?: number; broadcastAt?: number | null };
+type MintPreviews = { dataAt: (index: number) => Hex; counter: { next: number } };
+type BurstOptions = {
+  counter?: MintPreviews["counter"];
+  start: number; deadline: number; intervalMs?: number; maxInFlight?: number;
+  now: () => number; sleep: (ms: number) => Promise<unknown>;
+  pending?: Set<Promise<void>>;
+  missed?: (reason: string, count: number) => void;
+  stopped?: () => boolean;
+};
+
+export async function firstCleanPreview(dataAt: MintPreviews["dataAt"], expect: PreviewExpectation, runBaw: typeof baw, {
+  start, deadline, intervalMs = 300, maxInFlight = 3, now, sleep, pending = new Set(), counter = { next: 0 }, missed, stopped,
+}: BurstOptions): Promise<PreviewHit | null> {
+  let reason = "window closed";
+  let previews = 0;
+  let done = false;
+  let resolve!: (hit: PreviewHit) => void;
+  const winner = new Promise<PreviewHit>(r => { resolve = r; });
+  async function attempt(at: number, data: Hex) {
+    try {
+      const preview = await runBaw(previewArgs(data, expect), BURST_PREVIEW_TIMEOUT_MS);
+      const arrived = now();
+      if (done || arrived >= deadline) return;
+      const bad = cleanPreview(preview, expect);
+      if (bad) { reason = bad; return; }
+      done = true;
+      resolve({ preview, arrived, previewMs: arrived - at, previews });
+    } catch (error) {
+      if (!done) reason = String(error);
+    }
+  }
+  let next = start;
+  try {
+    while (!stopped?.()) {
+      const at = now();
+      if (at >= deadline) break;
+      if (at >= next) {
+        next = at + intervalMs;
+        if (pending.size < maxInFlight) {
+          previews++;
+          const task = attempt(at, dataAt(counter.next++));
+          pending.add(task);
+          void task.then(() => pending.delete(task));
+          // Let immediately available responses settle before scheduling the next tick.
+          await new Promise<void>(r => setImmediate(r));
+          if (done) return winner;
+        }
+      }
+      const wait = Math.min(next, deadline) - now();
+      if (wait > 0) {
+        const hit = await Promise.race([winner, sleep(wait).then(() => null)]);
+        if (hit || done) return winner;
+      }
+    }
+    missed?.(reason, previews);
+    return null;
+  } finally {
+    done = true;
+  }
+}
+
+function timedExecute(run: typeof baw, now: () => number, start: number,
+  timing: ExecuteTiming) {
+  return async (args: string[]) => {
+    const began = now();
+    timing.broadcastAt = null;
+    try {
+      const response = await run(args);
+      if (response?.success === true && response.data?.status === "BROADCASTED")
+        timing.broadcastAt = Number(((now() - start) / 1000).toFixed(1));
+      return response;
+    } finally {
+      timing.executeMs = now() - began;
+    }
+  };
+}
+
 // Preview, execute only if the preview is clean, then wait for the receipt
 export async function previewExecute(data: Hex, expect: PreviewExpectation, label: string, runBaw = baw,
-  hooks?: { log: (message: string) => void; beforeExecute: (preview: any) => boolean; receipt: typeof receiptStatus },
-  receipt = marketDeps.receipt,
+  hooks?: { log?: (message: string) => void; beforeExecute: (preview: any) => boolean; receipt?: typeof receiptStatus },
+  receipt = marketDeps.receipt, previewed?: PreviewHit,
 ): Promise<SendResult> {
   const log = hooks?.log ?? ((message: string) => console.log(safeLines(message)));
-  let p;
+  let p: any;
   try {
-    p = await runBaw(["contract-call", "preview", "--binanceChainId", BINANCE_CHAIN_ID, "--from", expect.wallet, "--to", expect.to, "--value", "0", "--inputData", data]);
+    p = previewed ? previewed.preview : await runBaw(previewArgs(data, expect));
   } catch (err) {
     log(`  ${label}: preview failed (${(err as Error).message}); not sending`);
     return { sent: false };
@@ -577,7 +917,7 @@ export async function previewExecute(data: Hex, expect: PreviewExpectation, labe
     return { sent: true, hash: "0x" as Hex, status: "unconfirmed" };
   }
   try {
-    const status = hooks ? await hooks.receipt(hash as Hex) : (await receipt(hash as Hex)).status;
+    const status = hooks?.receipt ? await hooks.receipt(hash as Hex) : (await receipt(hash as Hex)).status;
     log(`  ${label}: ${status} https://bscscan.com/tx/${hash}`);
     return { sent: true, hash: hash as Hex, status };
   } catch {
@@ -632,10 +972,20 @@ async function quoteLegs(market: Address, wallet: Address, legs: ReturnType<type
     if (minOut <= 0n) throw new Error("quote too small");
     return { ...leg, ...q, minOut };
   }));
+  // Binance caches failed simulations by payload. Keep the index across execute retries.
   const data = multiMintCalldata(market, wallet, quotes, integrator);
+  const previews: MintPreviews = {
+    counter: { next: 0 },
+    dataAt(index) {
+      if (index === 0) return data;
+      const offset = BigInt(index);
+      if (quotes.some(q => q.minOut <= offset)) throw new Error("No distinct mint preview left");
+      return multiMintCalldata(market, wallet, quotes, integrator, offset);
+    },
+  };
   const details = quotes.map(q => ({ tokenId: String(q.token), outcome: q.name, stake: fmt(q.stake),
     otOut: fmt(q.otOut), minimum: fmt(q.minOut), protocolFee: fmt(q.fee), integratorFee: fmt(q.integratorFee) }));
-  return { data, details };
+  return { data, details, previews };
 }
 
 // A transient RPC error must not leave a leg unmeasured (an unmeasured winner is never auto-claimed),
@@ -675,6 +1025,9 @@ async function expectedPayout(d: Pick<AutoDeps, "simulateClaim" | "simPayout">, 
 
 export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?: (code: number) => void } = marketDeps): Promise<void> {
   if (argv[0] === "auto") return cmdAuto(argv.slice(1), deps);
+  const flag = argv.find(a => a === "--fast" || a === "--no-fast");
+  const { args, mintFast } = fastOptions(argv);
+  argv = args;
   if (argv[0] === "rounds") return cmdBlitzRounds(deps);
   const integrator = loadIntegrator();
   const pickRaw = argv[0];
@@ -708,11 +1061,7 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
   const market = addr(round.marketAddress, "market");
   if (pinnedMarket && market !== pinnedMarket)
     throw new Error(`Blitz round ${id} is market ${market}, not the given ${pinnedMarket}; nothing was sent. Quote again`);
-  const { tradingStart, tradingEnd, raceEnd } = round;
-  if (![tradingStart, tradingEnd, raceEnd].every(Number.isSafeInteger) ||
-      !(tradingStart < tradingEnd && tradingEnd <= raceEnd)) {
-    throw new Error("invalid Blitz round timing: expected safe integers tradingStart < tradingEnd <= raceEnd");
-  }
+  const { tradingStart, tradingEnd } = blitzTiming(round);
   if (!(round.tradingStart > current + ENTRY_LEAD_SECONDS)) throw new Error("Blitz round needs more than 8 seconds before trading starts");
   if (typeof round.roundId === "string" ? !ROUND_ID.test(round.roundId) : !Number.isSafeInteger(round.roundId) || round.roundId < 0) {
     throw new Error("invalid Blitz round ID");
@@ -726,15 +1075,27 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
   const allowance = await deps.usdtAllowance(wallet);
   if (allowance < amount) throw new Error(`Router allowance ${fmt(allowance)} < ${fmt(amount)} USDT. Approve ahead of time: bun scripts/baw-42.ts approve ${fmt(amount)}`);
   if (await deps.usdtBalance(wallet) < amount) throw new Error(`USDT balance below round cost ${fmt(amount)}`);
-  const { data, details } = await quoteLegs(market, wallet, legs, integrator, deps.quoteMint);
+  const { data, details, previews } = await quoteLegs(market, wallet, legs, integrator, deps.quoteMint);
+  const { baseEnd, entryStart, entryEnd, usable, schedules } =
+    await priceClock(deps.priceSchedule, market, legs.map(l => l.token), round);
+  if (!usable) throw new Error("no base-price window");
   for (const q of details) {
     console.log(`Round ${roundId} (${market}): ${q.tokenId}=${q.outcome}, ${q.stake} USDT -> ~${q.otOut} OT (min ${q.minimum}, ${BLITZ_SLIPPAGE_PCT}% slippage), fee ${q.protocolFee} USDT protocol + ${q.integratorFee} USDT integrator (${describeIntegrator(integrator)})`);
   }
+  if (legs.length === outcomes.length) {
+    console.log(`Picks cover all ${legs.length} outcomes: this seeds the round (one of them must win, but fees and later buyers decide whether the payout beats the cost).`);
+  }
+  for (const { tokenId, steps, raceEndPrice } of schedules) {
+    const prices = steps.length === 1
+      ? `${steps[0]!.price} for the whole trading window`
+      : steps.map(p => `${p.price} from +${p.t - tradingStart}s`).join(", ");
+    console.log(`  Price clock (on-chain) token ${tokenId} (USDT/token): ${prices}. At race end: ${raceEndPrice}.`);
+  }
   const seconds = tradingStart - now();
-  console.log(`  Round cost ${fmt(amount)} USDT locked until settlement. Window opens in ${seconds}s and lasts 10s.`);
+  console.log(`  Round cost ${fmt(amount)} USDT locked until settlement. Base-price window opens in ${seconds}s and lasts ${baseEnd - tradingStart}s. Trading closes +${tradingEnd - tradingStart}s. Sending stops at +${entryEnd - tradingStart}s.`);
   if (quote || dryRun) {
     const picks = legs.map(l => `${l.token}:${fmt(l.stake)}`).join(",");
-    const command = `bun scripts/baw-42.ts blitz ${picks} ${usdtStr} --round ${roundId} --market ${market} --yes`;
+    const command = `bun scripts/baw-42.ts blitz ${picks} ${usdtStr} --round ${roundId} --market ${market} --yes${flag ? " " + flag : ""}`;
     if (quote) {
       console.log(command);
       console.log(`Run it before trading starts in ${seconds}s (8s cutoff). Nothing was sent.`);
@@ -745,35 +1106,34 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
     console.log("This dry run uses that round's window; to enter, quote a later round with --quote.");
   }
 
-  // Binance simulates against the latest mined block, which can still be stamped before
-  // tradingStart for a moment after the window opens, so start one second in
-  while (Date.now() < round.tradingStart * 1000 + 1000) await deps.sleep(50);
-  const retryDeadline = (round.tradingEnd - 1) * 1000;
-  async function pauseBeforeRetry() {
-    const remaining = retryDeadline - Date.now();
-    if (remaining > 0) await deps.sleep(Math.min(250, remaining));
-  }
+  if (!mintFast) console.log(FAST_WARNING);
+  const start = tradingStart * 1000;
+  using pool = new SendPool(deps, mintFast);
+  const warmIn = start - 3000 - Date.now();
+  if (mintFast && warmIn > 0) await deps.sleep(warmIn);
+  pool.prepare();
+  const retryDeadline = entryEnd * 1000;
   const mintExpect: PreviewExpectation = { wallet, to: ROUTER, maxUsdtOut: amount };
+  // Outstanding reads from a rejected attempt still occupy slots in the next burst.
+  const pending = new Set<Promise<void>>();
+  const burst = () => firstCleanPreview(previews.dataAt, mintExpect, pool.run, {
+    counter: previews.counter,
+    start: start - pool.lead, deadline: retryDeadline, now: Date.now, sleep: deps.sleep, pending,
+    missed: (reason, count) => console.log(safeLines(`  timing: ${NO_CLEAN_PREVIEW} (${count} previews, ${reason}), fast=${mintFast} (${pool.mode})`)),
+  });
+  const describe = (hit: PreviewHit) => `first clean preview at ${hit.arrived >= start ? "+" : ""}${((hit.arrived - start) / 1000).toFixed(1)}s` +
+    ` (took ${(hit.previewMs / 1000).toFixed(1)}s, ${hit.previews} preview${hit.previews === 1 ? "" : "s"}), fast=${mintFast} (${pool.mode})`;
   if (dryRun) {
-    let result = "window closed";
-    while (Date.now() < retryDeadline) {
-      let bad: string | null;
-      try {
-        const p = await deps.baw(["contract-call", "preview", "--binanceChainId", BINANCE_CHAIN_ID, "--from", wallet, "--to", ROUTER, "--value", "0", "--inputData", data]);
-        bad = cleanPreview(p, mintExpect);
-      } catch (err) {
-        bad = (err as Error).message;
-      }
-      console.log(safeLines(`  dry run: preview ${bad ?? "clean"}`));
-      if (!bad) {
-        result = "clean";
-        break;
-      }
-      await pauseBeforeRetry();
-    }
-    console.log(`  dry run result: ${result}; nothing sent`);
+    const hit = await burst();
+    if (hit) console.log(`  timing: ${describe(hit)}`);
+    if (hit) console.log("  dry run: preview clean");
+    console.log(`  dry run result: ${hit ? "clean" : NO_CLEAN_PREVIEW}; nothing sent`);
     return;
   }
+
+  // Read the baseline close to the round, without spending the opening seconds on RPC.
+  const prepareIn = start - 2000 - Date.now();
+  if (prepareIn > 0) await deps.sleep(prepareIn);
 
   // Every exit from here says how to recover. Ctrl-C prints a message for the stage it interrupts:
   // a mint or claim in flight may or may not land, so those messages say how to check.
@@ -793,9 +1153,24 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
     // Retry only while nothing has been broadcast, so a slow receipt never causes a second mint
     const baseline = await holdings(legs, market, wallet, deps.holding);
     let mint: SendResult = { sent: false };
+    let rejected = 0;
     while (!mint.sent && Date.now() < retryDeadline) {
-      mint = await previewExecute(data, mintExpect, "mint", deps.baw, undefined, deps.receipt);
-      if (!mint.sent) await pauseBeforeRetry();
+      pool.prepare();
+      const hit = await burst();
+      if (!hit) break;
+      if (Date.now() < start) await deps.sleep(start - Date.now());
+      const timing: ExecuteTiming = {};
+      mint = await previewExecute(data, mintExpect, "mint", timedExecute(pool.run, Date.now, start, timing), {
+        beforeExecute: () => Date.now() >= entryStart * 1000 && Date.now() < retryDeadline,
+      }, deps.receipt, hit);
+      console.log(`  timing: ${describe(hit)}` +
+        (timing.executeMs === undefined ? ", execute skipped" : `, execute took ${(timing.executeMs / 1000).toFixed(1)}s`) +
+        (timing.broadcastAt == null ? "" : `, broadcast at +${timing.broadcastAt.toFixed(1)}s`));
+      if (!mint.sent && timing.executeMs !== undefined && ++rejected >= 3) {
+        console.log(`  ${THREE_REJECTIONS}; nothing was bought.`);
+        return;
+      }
+      if (!mint.sent && Date.now() < retryDeadline) await deps.sleep(Math.min(250, retryDeadline - Date.now()));
     }
     if (!mint.sent) {
       console.log("  Missed the window; nothing was bought.");
@@ -865,7 +1240,7 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
 }
 
 const autoDeps = {
-  ...marketDeps, now, sleep,
+  ...marketDeps, now, nowMs: () => Date.now(), sleep,
   autoReceipt: (hash: Hex, deadline?: number) => {
     if (deadline === undefined) return receiptStatus(hash);
     const timeout = Math.min(120_000, deadline * 1000 - Date.now());
@@ -910,7 +1285,7 @@ async function cmdAuto(args: string[], deps: typeof marketDeps) {
   let wallet: Address;
   try { wallet = await deps.bawWallet(); }
   catch (error) {
-    if (await connected(deps.baw)) throw error;
+    if (error instanceof BawVersionError || await connected(deps.baw)) throw error;
     autoDeps.emit({ event: "stop", live: config.live, reason: "session_expired", message: sessionMessage });
     return;
   }
@@ -944,8 +1319,8 @@ export async function withAutoLock(config: ReturnType<typeof parseAuto>, wallet:
   } finally { unsubscribe(); }
 }
 
-export type AutoDeps = Pick<typeof autoDeps, "now" | "sleep" | "autoReceipt" | "outcomes" | "allowance" |
-  "bnbBalance" | "gasPrice" | "balance" | "holding" | "simulateClaim" | "simPayout" | "emit" | "signals" | "exit" | "upcomingRounds" | "readVersion" | "quoteMint" | "baw"> & { ownsLock: () => boolean; journal: ReturnType<typeof lockWallet> };
+export type AutoDeps = Pick<typeof autoDeps, "nowMs" | "now" | "sleep" | "autoReceipt" | "outcomes" | "allowance" |
+  "bnbBalance" | "gasPrice" | "balance" | "holding" | "simulateClaim" | "simPayout" | "emit" | "signals" | "exit" | "upcomingRounds" | "readVersion" | "quoteMint" | "priceSchedule" | "baw"> & Transport & { ownsLock: () => boolean; journal: ReturnType<typeof lockWallet> };
 
 export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Address, d: AutoDeps) {
   const sessionStart = d.now();
@@ -997,11 +1372,24 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
     }
   }
 
-  async function send(entry: Entry, data: Hex, action: "mint" | "claim", allowed: () => boolean, minUsdtIn?: bigint, deadline?: number) {
-    const mint = action === "mint";
+  type SendOptions =
+    | { action: "mint"; previews: MintPreviews; pool: SendPool; tradingStart: number; entryStart: number; entryEnd: number }
+    | { action: "claim"; minUsdtIn: bigint; deadline: number | undefined };
+
+  const pending = new Set<Promise<void>>();
+  async function send(entry: Entry, data: Hex, allowed: () => boolean, options: SendOptions) {
+    const { action } = options;
+    const mint = options.action === "mint";
+    // The mint pool belongs to the round (enterNext disposes it); disposing it here would drop the warm
+    // connections before a retry.
+    using claimPool = mint ? undefined : new SendPool(d, false, false);
+    const pool = mint ? options.pool : claimPool!;
+    if (mint) pool.prepare();
+    const deadline = mint ? undefined : options.deadline;
     const expect: PreviewExpectation = { wallet, to: mint ? ROUTER : entry.market, maxUsdtOut: mint ? entry.cost : 0n,
-      ...(minUsdtIn !== undefined && { minUsdtIn, claimToken: entry.winner!.token }) };
+      ...(!mint && { minUsdtIn: options.minUsdtIn, claimToken: entry.winner!.token }) };
     const fields = { roundId: entry.id, action } as const;
+    const timing: ExecuteTiming & { previewMs?: number; previews?: number } = {};
     let clean = false;
     let deferred = false;
     let payment = 0n;
@@ -1012,19 +1400,39 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
     let result: SendResult = { sent: false };
     try {
       let failed = false;
-      const run = async (args: string[]) => {
+      // Keep any session failure through the winner and execute, including overlapping replies.
+      const run = async (args: string[], previewTimeoutMs?: number) => {
         try {
-          const response = await d.baw(args);
+          const response = await pool.run(args, previewTimeoutMs);
           // Contract-level rejections (reverts, limits, one-at-a-time) are not session problems; skip the
           // extra status call for them so preview retries inside the 10 s window stay fast.
-          failed = response?.success !== true && !CONTRACT_ERROR.test(String(response?.error?.code ?? response?.code ?? ""));
+          failed ||= response?.success !== true && !CONTRACT_ERROR.test(String(response?.error?.code ?? response?.code ?? ""));
           return response;
         } catch (error) {
           failed = true;
           throw error;
         }
       };
-      result = await previewExecute(data, expect, action, run, {
+      let hit: PreviewHit | null = null;
+      let execute = run;
+      if (mint) {
+        const start = options.tradingStart * 1000;
+        hit = await firstCleanPreview(options.previews.dataAt, expect, run, {
+          counter: options.previews.counter,
+          pending, stopped: () => !!s.reason,
+          start: start - pool.lead, deadline: options.entryEnd * 1000, now: d.nowMs, sleep: d.sleep,
+          missed(reason, previews) {
+            emit("preview", { ...fields, clean: false, previews, message: safeText(reason, 500) });
+          },
+        });
+        if (hit) {
+          if (d.nowMs() < start) await d.sleep(start - d.nowMs());
+          timing.previewMs = hit.previewMs;
+          timing.previews = hit.previews;
+          execute = timedExecute(run, d.nowMs, start, timing);
+        }
+      }
+      if (!mint || hit) result = await previewExecute(data, expect, action, execute, {
         receipt(hash) {
           d.journal.broadcast(hash);
           if (expired(deadline)) throw new Error("Sweep deadline reached");
@@ -1045,12 +1453,12 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
           d.journal.begin({ ...fields, market: entry.market, stake: fmt(entry.cost), requestId },
             mint ? entry : undefined);
           journalBegun = true;
-          // Fsync can consume the remaining trading window or claim margin.
-          deferred = !allowed();
           if (!d.ownsLock()) {
             intentFailure = "the lock was lost after recording intent";
             throw new Error("Lost lock while recording intent");
           }
+          // Fsync and lock verification can consume the remaining window.
+          deferred = !allowed();
           if (deferred) {
             d.journal.finish("rejected");
             return false;
@@ -1059,7 +1467,7 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
           sending = entry;
           return true;
         },
-      });
+      }, undefined, hit ?? undefined);
       if (sending) {
         const status = !result.sent ? "rejected" : result.status === "success" || result.status === "reverted"
           ? result.status : "unconfirmed";
@@ -1088,7 +1496,7 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
         }),
         hash: result.sent ? result.hash : undefined, command: "baw wallet tx-history --json" });
     }
-    if (result.sent) emit("sent", { ...fields, ...result });
+    if (result.sent) emit("sent", { ...fields, ...result, ...timing, fast: pool.mode });
     if (exitAfterSend) {
       if (mint && result.sent && result.status !== "reverted") s.enter(entry);
       if (!mint && result.sent && result.status === "success") s.claimedWinner(entry);
@@ -1118,7 +1526,7 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
       if (!safe()) return;
       const receiptDeadline = nextStart === undefined ? deadline : Math.min(nextStart - 2, deadline ?? Infinity);
       preparing = false;
-      const { result, deferred, payment } = await send(entry, claimCalldata(wallet, token, amount), "claim", safe, expected, receiptDeadline);
+      const { result, deferred, payment } = await send(entry, claimCalldata(wallet, token, amount), safe, { action: "claim", minUsdtIn: expected, deadline: receiptDeadline });
       if (deferred) return;
       if (!result.sent || result.status !== "success") throw new Error("Claim not confirmed");
       s.claimedWinner(entry);
@@ -1166,7 +1574,7 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
         } catch (error) { console.error(safeText(String(error), 500)); }
       }
       const win = s.settle(entry, winningToken, payout);
-      emit("settled", { roundId: entry.id, win, winningToken: String(winningToken),
+      emit("settled", { roundId: entry.id, win, pickWon: !!winner, winningToken: String(winningToken),
         picked: entry.legs.map(l => String(l.token)), cost: fmt(entry.cost), expectedPayout: payout === null ? null : fmt(payout) });
       if (live && !halted && !reconcile) {
         try { d.journal.update(entry.market, winner ? { settled: "won", winningToken: String(winningToken) } : { settled: "lost" }); }
@@ -1196,20 +1604,20 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
       catch { return true; } // Report a malformed address once below.
     });
     if (!r) { s.checkLimits(); s.reason ||= "no upcoming round"; return; }
-    const { tradingStart, tradingEnd, raceEnd } = r;
     const rawId = String(r.roundId);
     const id = safeText(rawId, Infinity);
     const skip = (reason: string) => {
       s.skip();
-      emit("skipped", { roundId: safeText(id), reason: safeText(reason) });
+      emit("skipped", { roundId: safeText(id), reason: safeText(reason, 240) });
     };
     let market: Address;
     try { market = addr(r.marketAddress, "market"); }
     catch (error) { invalidMarkets.add(r.marketAddress); return skip(String(error)); }
     s.markets.add(market);
-    if (!(typeof r.roundId === "string" ? ROUND_ID.test(rawId) : Number.isSafeInteger(r.roundId) && r.roundId >= 0)
-      || ![tradingStart, tradingEnd, raceEnd].every(Number.isSafeInteger)
-      || tradingEnd <= tradingStart || raceEnd < tradingEnd) return skip("Invalid Blitz round");
+    if (!(typeof r.roundId === "string" ? ROUND_ID.test(rawId) : Number.isSafeInteger(r.roundId) && r.roundId >= 0)) return skip("Invalid Blitz round");
+    let timing;
+    try { timing = blitzTiming(r); } catch { return skip("Invalid Blitz round"); }
+    const { tradingStart, raceEnd } = timing;
     if (rounds.some(x => x && String(x.roundId) === rawId && x.marketAddress !== r.marketAddress)) {
       ambiguousIds.add(rawId);
       return skip("ambiguous round (one round ID, two markets)");
@@ -1221,13 +1629,14 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
     try { await verifyMarket(market, d.readVersion); }
     catch (error) { return skip(String(error)); }
     if (s.reason) return;
-    let selected, quoted;
+    let selected, quoted, seeds, clock;
     try {
       const m = await d.outcomes(market);
       if (s.reason) return;
       if (!m) return skip("outcomes fetch failed");
       selected = selectLegs(config.pick, m.outcomes);
       const { cost, legs } = selected;
+      seeds = legs.length === m.outcomes.length;
       if (s.checkLimits(cost)) return;
       if (cost > maxCost) maxCost = cost;
       if (await d.allowance(wallet) < cost) {
@@ -1240,28 +1649,36 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
       }
       if (s.reason) return;
       quoted = await quoteLegs(market, wallet, legs, integrator, d.quoteMint);
+      if (s.reason) return;
+      clock = await priceClock(d.priceSchedule, market, legs.map(l => l.token), r);
+      if (!clock.usable) return skip("no base-price window");
     } catch (error) { return skip(error instanceof Error ? error.message : String(error)); }
     const { legs, cost } = selected;
-    const { data, details } = quoted;
+    const { data, details, previews } = quoted;
     const entry: Entry = { id, market, legs, cost, raceEnd };
-    emit("quote", { roundId: id, legs: details, cost: fmt(cost), ...(details.length === 1 && details[0]) });
+    const { entryStart, entryEnd, baseEnd, schedules } = clock;
+    emit("quote", { roundId: id, baseEnd, schedules, legs: details, cost: fmt(cost), ...(seeds && { seeds: true }), ...(details.length === 1 && details[0]) });
     let nextPoll = d.now();
-    while (!s.reason && d.now() < tradingStart + 1) {
-      if (d.now() >= nextPoll && d.now() < tradingStart - 2) {
+    using pool = new SendPool(d, config.mintFast);
+    // Leave the last two seconds for gas and holdings reads before previews open.
+    while (!s.reason && d.now() < tradingStart - 2) {
+      if (d.nowMs() >= tradingStart * 1000 - 3000) pool.prepare();
+      if (d.now() >= nextPoll) {
         await poll(tradingStart);
         nextPoll = d.now() + 3;
         if (s.checkLimits(cost)) return;
       }
       await d.sleep(250);
     }
+    pool.prepare();
     if (!s.reason) await checkGas();
     if (s.reason === "low_gas" || s.reason === "gas_unknown") return;
-    const open = () => !s.reason && d.now() >= tradingStart && d.now() < tradingEnd - 1;
-    let failures = 0;
-    while (open()) {
+    const open = () => !s.reason && d.now() >= entryStart && d.now() < entryEnd;
+    let rejected = 0;
+    while (!s.reason && d.now() < entryEnd) {
       const before = live ? await holdings(legs, market, wallet, d.holding) : null;
-      if (!open()) break;
-      const { result, simulated, clean, deferred } = await send(entry, data, "mint", open);
+      if (s.reason || d.now() >= entryEnd) break;
+      const { result, simulated, clean, deferred } = await send(entry, data, open, { action: "mint", previews, pool, tradingStart, entryStart, entryEnd });
       if (simulated) {
         s.enter(entry);
         s.settle(entry, null, 0n);
@@ -1280,15 +1697,16 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
         return;
       }
       if (s.reason || deferred) break;
-      if (clean) return skip("execute rejected before broadcast");
-      if (++failures >= 3) return skip("three non-clean previews");
+      if (!clean) return skip(NO_CLEAN_PREVIEW);
+      if (++rejected >= 3) return skip(THREE_REJECTIONS);
       if (open()) await d.sleep(250);
     }
-    if (s.reason !== "session_expired") skip(s.reason || "window closed");
+    if (s.reason !== "session_expired") skip(s.reason || (rejected ? "execute rejected before broadcast" : "window closed"));
   }
 
   try {
     emit("start", { wallet, budget: fmt(config.budget), mode: live ? "live" : "dry run, simulating all entries as losses" });
+    if (!config.mintFast) emit("warning", { message: FAST_WARNING });
     try {
       await checkGas();
       while (!s.reason && s.entered < config.maxRounds) await enterNext();
@@ -1327,6 +1745,8 @@ function help(): void {
   console.log(`42.space x Binance Agentic Wallet helper (signing is done by the baw CLI)
 
 Usage:
+  bun scripts/baw-42.ts terms [accept]                          show or record acceptance of the Terms of Use
+  bun scripts/baw-42.ts check                                   check baw version, wallet status and latest npm release
   bun scripts/baw-42.ts wallet                                  Agentic Wallet address, BNB, USDT, Router allowance
   bun scripts/baw-42.ts approve <usdt>                          set the Router's USDT allowance to exactly <usdt> (0 = revoke)
   bun scripts/baw-42.ts markets [--status live|ended|finalised] [--category <slug>] [--search <text>] [--limit <n>]
@@ -1336,6 +1756,8 @@ Usage:
   bun scripts/baw-42.ts buy <market> <picks> <usdt> [slip%]   quote + baw commands to buy (default slippage ${DEFAULT_SLIPPAGE_PCT}%)
   bun scripts/baw-42.ts sell <market> <tokenIds> [amount|all] [slip%]
                                                                 quote + baw commands to sell
+  buy/sell --fast --yes sends once after a clean preview and requires prior approval.
+  Add --accept-exit-cost on buy/sell to allow auto-send when exit cost is at least 10% or unknown.
   bun scripts/baw-42.ts claim <market>|all                      claim commands for finalised markets
   bun scripts/baw-42.ts wait <txHash>                           wait until a tx is mined
   bun scripts/baw-42.ts blitz auto --pick <picks> [--stake <usdt>] --budget <usdt> --max-rounds <n> --max-losses <n>
@@ -1357,8 +1779,22 @@ Environment: BSC_RPC (optional, defaults to https://bsc-dataseed.bnbchain.org)
 Tutorial: docs/binance-agentic-wallet-tutorial.md`);
 }
 
+export async function cmdTerms(args: string[], wallet = bawWallet) {
+  if (args.length === 1 && args[0] === "accept") {
+    const record = acceptTerms(await wallet().catch(() => null));
+    console.log(`Accepted 42.space's Terms of Use at ${record.acceptedAt} (${TERMS_URL})`);
+    return;
+  }
+  if (args.length) throw new Error("Usage: bun scripts/baw-42.ts terms [accept]");
+  const record = readTerms();
+  console.log(`42.space's Terms of Use: ${TERMS_URL}`);
+  console.log(record ? `Accepted at ${record.acceptedAt ?? "unknown time"}` : "Not accepted");
+}
+
 // === MAIN ===
 const commands: Record<string, (argv: string[]) => Promise<void>> = {
+  terms: cmdTerms,
+  check: async () => { process.exitCode = await checkSession(); },
   wallet: () => cmdWallet(),
   approve: cmdApprove,
   markets: cmdMarkets,
@@ -1371,17 +1807,37 @@ const commands: Record<string, (argv: string[]) => Promise<void>> = {
   blitz: cmdBlitz,
 };
 
+const TERMS_REFUSAL = `Before the first trade, the user must agree to 42.space's Terms of Use: ${TERMS_URL} . Ask them; only after they agree, run: bun scripts/baw-42.ts terms accept`;
+
+export async function dispatch(cmd: string, args: string[], run: (args: string[]) => Promise<void>, accepted = termsAccepted) {
+  const trade = ["buy", "sell", "claim", "approve"].includes(cmd)
+    || (cmd === "blitz" && args[0] !== "rounds");
+  if (trade && !accepted()) {
+    throw new Error(TERMS_REFUSAL);
+  }
+  await run(args);
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
+  if (rest.some(arg => arg.startsWith("--accept-exit-cost="))) {
+    console.error("--accept-exit-cost takes no value");
+    process.exit(1);
+  }
+  if (cmd !== "buy" && cmd !== "sell" && rest.includes("--accept-exit-cost")) {
+    console.error("--accept-exit-cost applies only to buy and sell");
+    process.exit(1);
+  }
   const run = cmd ? commands[cmd] : undefined;
-  if (!run) {
+  if (!cmd || !run) {
     help();
     process.exit(cmd && cmd !== "help" ? 1 : 0);
   }
   try {
-    await run(rest);
+    await dispatch(cmd, rest, run);
   } catch (e) {
-    console.error(`Error: ${String((e as Error)?.message ?? e).split("\n").slice(0, 6).map(line => safeText(line, 500)).join("\n")}`);
+    if (e instanceof Error && e.message === TERMS_REFUSAL) console.error(TERMS_REFUSAL);
+    else console.error(`Error: ${String((e as Error)?.message ?? e).split("\n").slice(0, 6).map(line => safeText(line, 500)).join("\n")}`);
     process.exit(1);
   }
 }

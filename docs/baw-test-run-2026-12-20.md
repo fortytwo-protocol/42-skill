@@ -28,7 +28,7 @@ The tutorial's Step 4, Step 5 and Troubleshooting now cover all of this.
 
 Approve 1 USDT, buy 1 USDT of one outcome, approve the outcome token, sell it all. All four previews
 were clean and all four transactions succeeded. The round trip cost about 0.03 USDT in fees and curve
-spread, plus about 0.0001 BNB gas. The quote showed both fees, and the integrator fee was 40 bps.
+spread, plus about 0.0001 BNB gas. The quote showed the fees.
 
 **Preview amount units:** `balanceChanges[].change`, `allowanceChanges[].preAmount/postAmount` and
 `parsedTx.amount` are **raw 18-decimal integers sent as JSON numbers**, for example

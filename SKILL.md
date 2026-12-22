@@ -10,8 +10,8 @@ description: |
 license: MIT
 metadata:
   author: 42.space
-  version: '1.0.0'
-  requiredCliVersion: '1.12.0'
+  version: '1.1.0'
+  requiredCliVersion: '1.13.3'
   requires:
     skills:
       - binance-agentic-wallet
@@ -39,11 +39,19 @@ risk checks) and then `baw contract-call execute`. See `SECURITY.md` for the ful
 
 ## Rules for the agent (read first)
 
+0. **Before the user's first trade, get their agreement to 42.space's Terms of Use.** Show them the link,
+   https://docs.42.space/legal/terms-of-use , and ask in these words or equivalent: "Trading on 42.space
+   through this skill is subject to 42.space's Terms of Use. Please read them. Do you agree?" Only after an
+   explicit yes, run `bun scripts/baw-42.ts terms accept`, which records the agreement on this machine.
+   Never run it yourself without that yes, and never summarise or interpret the Terms for the user: point
+   them to the document. Until it is recorded, every trading command refuses (read-only ones still work).
+   If the user says no, don't trade for them.
 1. **Never run `baw contract-call execute` without the user's explicit "yes" for that transaction**,
    given after you have shown them the quote and the preview. A yes for one transaction does not
-   cover the next one. The only exceptions are rules 2 and 3.
+   cover the next one. The only exceptions are rules 2, 3 and 3a.
 2. **`blitz … --yes` executes on its own: the mint, and a claim if a pick wins.** Run it only after:
-   (a) a `blitz … --quote` (or `--dry-run`) that names the round, picks, per-outcome stakes and total round cost; (b) telling the user, in these
+   (a) a `blitz … --quote` (or `--dry-run`) that names the round, picks, per-outcome stakes and total round cost, plus, before the
+   user's first Blitz entry, how a round works and its risks ("Blitz / Token Race" below); (b) telling the user, in these
    words or equivalent, "this will send the mint automatically, and the claim if it wins, without asking
    again"; and (c) the user's explicit yes **to automatic execution of that round** (`--round <roundId> --market <address>`),
    picks, per-outcome stakes and total round cost. A general request to "play Blitz", a quote or a dry run is not that yes. Each round needs
@@ -55,7 +63,13 @@ risk checks) and then `baw contract-call execute`. See `SECURITY.md` for the ful
    (c) the user's explicit yes to automatic trading **with that loss budget**, stated as a number. Pass
    that number as `--confirm-budget`; never fill it in yourself from `--budget`. Changing picks, stakes or any limit
    needs a new yes. Never start `--live` from a general request like "trade Blitz for me".
-4. Show every quote's numbers to the user, including **both fees** (protocol + integrator) and the
+3a. **`buy … --fast --yes` / `sell … --fast --yes` sends that one trade on its own** right after a preview
+   passes the strict gate, without showing the preview first. Use it only when the user asks for fast send on
+   an ordinary market, and only after: (a) the same command without `--fast --yes` was run and its quote
+   (picks, amounts, fees, minimum received) shown; (b) telling the user "this will send the trade automatically
+   without showing you the preview"; and (c) their explicit yes to that exact trade. Each trade needs its own
+   yes. Approvals and claims are never sent this way.
+4. Show every quote's numbers to the user, including the **fees** (protocol, plus integrator if one is set) and the
    minimum they will receive. Use the numbers the script prints; don't compute your own. Show the full
    market address (never a shortened one) and remind the user to do their own research before they confirm.
    Only a clear "yes", "confirm" or "go ahead" counts as confirmation; anything else is a no, so ask again.
@@ -78,10 +92,25 @@ risk checks) and then `baw contract-call execute`. See `SECURITY.md` for the ful
     or "sell when it reaches Y", say that this skill cannot place that order and offer two choices: trade
     now at the current quote (show it, and how far it is from their target), or check again later when
     they ask. Never turn a conditional request into an immediate trade without that choice.
-12. **Respect 42's Terms of Use.** 42.space restricts access from some countries, including the United States
-    and the United Kingdom ([Terms of Use](https://docs.42.space/legal/terms-of-use), section 2.2). If the
-    user says they are in one, do not help them trade, and never suggest a VPN or any other way around the
-    restriction.
+12. **Respect 42's Terms of Use** (https://docs.42.space/legal/terms-of-use). If the user says something
+    that the Terms don't allow (for example where they are), don't help them trade, and never suggest a VPN
+    or any other way around it.
+
+## Start of every session: check `baw`
+
+Before anything else in a fresh session, run:
+
+```bash
+bun scripts/baw-42.ts check
+```
+
+- `OK baw 1.13.3` and `OK wallet CONNECTED`: continue.
+- `FAIL baw … is out of date`: tell the user Binance refuses old CLI versions, and have them run
+  `npm install -g @binance/agentic-wallet@1.13.3`, then sign in again (`baw auth signin`). Run `check` again.
+- `FAIL wallet not connected`: the user signs in (`baw auth signin`, approve in the Binance app).
+- `Binance has published X …`: a newer CLI exists. Keep using 1.13.3 unless Binance refuses sign-in or
+  previews; then tell the user this skill needs an update.
+- Every command that calls `baw` also refuses to run on a version older than 1.13.3.
 
 ## Setup (once)
 
@@ -101,8 +130,8 @@ bun scripts/baw-42.ts wallet      # BSC address, BNB (gas), USDT, Router allowan
   Developer Mode). It expires after 7 days, has a daily limit, and is refused if the wallet balance is
   above Binance's cap.
 - The wallet needs **USDT on BSC (BEP-20, 18 decimals)** to trade and a little **BNB** for gas.
-- Optional: `BSC_RPC` for a private RPC; `INTEGRATOR_ADDRESS` / `INTEGRATOR_FEE_BPS` to change the
-  integrator fee (see Fees).
+- Optional: `BSC_RPC` for a private RPC; `INTEGRATOR_ADDRESS` / `INTEGRATOR_FEE_BPS` to add an
+  integrator fee (none by default; see Fees).
 
 ## Commands
 
@@ -116,7 +145,10 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 | `positions [wallet]` | Open positions and totals for the given or connected wallet, plus claimable winners including Blitz rounds via 42’s claimable-positions endpoint |
 | `market <market>` | Question, status, outcomes with tokenIds and prices |
 | `buy <market> <picks> <usdt> [slip%]` | Buy one or more outcomes. USDT is per outcome (default slippage 5%) |
+| `check` | `baw` version, wallet sign-in and the latest published `baw` (run first in every session) |
+| `terms` / `terms accept` | Show whether the user agreed to 42.space's Terms of Use / record that they did (rule 0) |
 | `sell <market> <tokenIds> [amount\|all] [slip%]` | Quote + transactions to sell |
+| `buy …` / `sell …` with `--fast --yes` | Send that one trade automatically after a strict preview gate, over a warm connection. **Sends without asking** (rule 3a) |
 | `claim <market>\|all` | Prepare one claim or use `claim all` to include Blitz winners via 42’s claimable-positions endpoint. Preview, confirm and wait separately for each |
 | `approve <usdt>` | Transaction setting the Router's USDT allowance to exactly `<usdt>` (`0` revokes) |
 | `wait <txHash>` | Wait until a transaction is mined |
@@ -143,7 +175,7 @@ they print the quote and the `baw contract-call preview` command(s) to run.
      skips holdings below one tick or below the requested amount (it prints each skip). For explicit IDs,
      the amount after rounding down must not exceed the holding.
    - Before asking for any yes, show **every leg** with its name, ID, input, expected output,
-     slippage minimum, price move, protocol fee and integrator fee. Show the printed totals too.
+     slippage minimum, price move and fees. Show the printed totals too.
      Several outcomes use one Router multicall. Each swap has its own minimum and any failure reverts all swaps.
 3. **For each printed transaction, in order:**
    1. Run the printed `baw contract-call preview … --json`.
@@ -155,11 +187,39 @@ they print the quote and the `baw contract-call preview` command(s) to run.
    ERC-6909 approval per token with insufficient allowance. Each approval needs its own preview and yes.
    Wait for all approvals to be mined before previewing the trade. One yes after that preview covers
    the whole multicall.
-4. **Check sell proceeds.** Selling before resolution pays a
-   **redeem tax** on top of the fee (a 1 USDT buy sold straight back returned 0.76 USDT in testing).
+4. **Check the exit cost (the redeem-tax kink).** See "Selling early: the redeem-tax kink" below. Before
+   any buy, tell the user the printed `sell straight back` line in plain words; before any sell, the
+   `exit cost` line. If a `WARNING` is printed, say it first, before asking for a yes.
 5. **Claim** once the market status is `finalised`: `claim <market>`, same steps. One transaction per market.
    `claim all` checks finalised positions and winners from 42’s claimable-positions endpoint (including Blitz rounds), verifies each on-chain and
    prints one claim per market that pays. Each still needs its own preview, yes and wait, one at a time.
+
+### Selling early: the redeem-tax kink
+
+Selling before a market resolves pays a **redeem tax** on top of the two ~1% fees. The tax is not flat:
+
+- For most of a market's life it is small, so a buy sold straight back costs about 2% in total.
+- Late in the market, after the curve's **kink**, the tax rises steeply, up to most of the position's value
+  near the end. In testing, 0.5 USDT bought and sold straight back returned about 0.49 USDT on a market
+  before its kink and about 0.24 USDT on one past it.
+- Selling a large share of an outcome's supply at once also costs more.
+- 42's docs describe the details: https://docs.42.space .
+
+So:
+
+- `buy` prints `sell straight back: …`, a read-only simulation of buying and selling straight back now. If
+  the exit cost is 10% or more it prints a `WARNING`: tell the user that a position bought now is
+  effectively **held to resolution**, and that a winning outcome pays at resolution while a losing one pays 0.
+- `sell` prints `exit cost: …`. With a `WARNING`, make sure the user knows how much they give up compared
+  with holding to resolution.
+- `buy|sell --fast --yes` refuses when the exit cost is 10% or more or unknown, unless the user
+  adds `--accept-exit-cost` after seeing the number. Never add it on your own.
+- Always tell the user the exit cost in plain words before they decide, even when it is low ("selling this
+  straight back would return about 0.29 of your 0.30 USDT"), and say which market it is.
+- If you suggest a market (for example for a first trade, or to try the skill), choose one whose exit cost is
+  low and tell the user why. Never pick a market past its kink for that. Before any buy on a market that
+  ends soon, check its exit cost first.
+- Blitz is not affected: Blitz positions can't be sold, only held to settlement.
 
 ### Reading a preview
 
@@ -172,10 +232,119 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 | `risks.riskDetails`, `risks.addresses` | Must be empty. Otherwise stop and show the user. |
 | `requireConfirmation` | `true` means the user must approve in the Binance App |
 
-## Blitz (advanced)
+## Blitz / Token Race (advanced)
 
-Blitz is a 30-second race between a few assets; holders of the winning asset's token share the round's pool.
-Mint only (no selling), a **10-second trading window**, rounds about every 37 seconds.
+### How a round works
+
+Blitz (called Token Race in the 42 app) is a short race between crypto assets, currently BTC, ETH and SOL.
+Each round is its own 42 market with one outcome per asset (`BTC Win`, `ETH Win`, `SOL Win`). The asset with
+the highest % price gain over the race wins, and holders of its outcome token split the round's whole USDT
+pool pro rata: **payout per winning token = round pool ÷ winning tokens**. Losing tokens pay nothing. A new
+round starts every few dozen seconds.
+
+A round moves through these phases. Their exact times differ between rounds and can change, so the skill
+never assumes them: it reads each round's timestamps from 42's API and its **price clock from the chain**
+(a read-only simulation of the price at every second of the round), and `blitz rounds`, `--quote` and auto
+mode print them.
+
+| Phase | Buying | What happens |
+|---|---|---|
+| **Pre-trade** | Open | Every asset costs the same base price. **The skill only sends here.** |
+| **Race** | See the quote | The assets race to the finish. |
+| **Settlement** | Closed | The price feed decides the winner; winners claim. |
+
+Fees: each mint pays 42's protocol fee on top of the stake, shown in every quote. Price is not probability.
+
+### Risks to tell the user
+
+- **The whole stake can be lost.** A losing pick pays 0. Positions are buy-only: no selling, no early exit;
+  the stake is locked until settlement.
+- **A winning pick can still lose money.** The payout depends on the final pool and on how many winning
+  tokens exist. Money that later buyers put on the winner can dilute the payout; money on the losers adds to it.
+- **Pre-trade buys are blind.** The base price is the cheapest entry, but you commit before the race moves.
+- **Fees on every round.** The protocol fee is paid on every mint, whether the pick wins or loses.
+- **Timing.** Pre-trade lasts seconds and the wallet sends one transaction at a time, so a round can be missed.
+  A late mint reverts if buying has closed or the price has moved past its 10% slippage floor. You then pay
+  only gas.
+- **Settlement is final**, decided by the round's price feed and 42's rules. This is not investment advice.
+
+### Entering in pre-trade: 1 to 3 outcomes, and seeding
+
+- Pick one, two or all three outcomes. Several picks go out as **one atomic Router multicall**, each swap with
+  its own quote, 10% slippage floor and fees; if any swap fails, the whole mint reverts.
+- The skill sends only while the on-chain clock shows the base price, and starts nothing from a second before
+  it ends. If it can't read the clock (the RPC must support `eth_call` block overrides), it sends nothing.
+- **Buying all three outcomes seeds the round**: you add liquidity to every asset, so one of your tokens
+  wins, but you get only that token's share of the pool back. Whether that beats your total cost depends on
+  the fees and on where later buyers put their money. Seeding is not risk-free. The quote says when your
+  picks seed the round.
+- **Points.** 42 awards points for trading. For rules and details, see **https://docs.42.space**. Never
+  estimate points.
+
+### Help the user set their own strategy
+
+Before a user seeds rounds or starts `blitz auto`, encourage them to decide on a plan of their own instead of
+entering round by round. Before discussing it, tell them, in these words or equivalent:
+
+> This is not financial, investment, legal or tax advice. The plan is yours alone, and the skill only
+> carries out your instructions. Event contracts are speculative and you can lose the whole amount you put
+> in. Only use money you can afford to lose. You are responsible for any decision you make and for
+> complying with the laws that apply to you.
+
+Then ask, and write their answers back to them in a few lines:
+
+- **Objective.** Why they are participating: points, seeding, a view on one asset, or entertainment.
+- **Picks.** One or two outcomes (a view on which asset wins) or all three (seeding: one token always wins,
+  but the payout can still be below the cost). Fixed IDs or `random`.
+- **Size.** Stake per outcome, and a total budget they can afford to lose completely.
+- **When to stop.** Number of rounds, losses in a row, or a time limit. These map to `--max-rounds`,
+  `--max-losses` and `--budget`.
+- **When to review.** For example after 10 or 20 rounds: compare total cost with credited claims in the
+  summary (`settled` events, `pickWon` and `win`), then keep, change or stop the plan.
+
+The plan is the user's. Don't choose picks or sizes for them, don't call any pick or plan better or
+profitable, don't describe expected returns, and don't suggest raising the stake to win back losses. When you
+repeat the plan back, end with: "This is your plan, not a recommendation. Not financial advice." If they
+have no preference, offer the smallest setting (one round, the minimum stake) so they can see how a round settles first.
+
+### Fast send (on for Blitz, off elsewhere)
+
+**Why.** Every `baw` call is a new program that opens a fresh connection to Binance, which costs about 1 s
+on a typical network before the request is even sent. A Blitz mint needs two calls (preview, then execute),
+and on a measured Mac it landed about 5 s after trading opened. The base price may last only 5 s, so those
+seconds decide whether the user gets the base price.
+
+**What it does.**
+- About 3 s before trading opens, the skill starts a few `baw` processes through its launcher
+  (`scripts/lib/baw-warm.mjs`). Each one opens the connection to Binance early, with a request to a public
+  Binance endpoint, and waits.
+- Previews then go out 0.2 s before trading opens (1 s before, if the warm processes can't start). Previews
+  that reach Binance before the first block after opening come back not clean and are ignored. Nothing is
+  signed by a preview.
+- Each preview in a round lowers the minimum tokens by a few wei (preview 0, 1, 2, …), because Binance
+  caches a failed simulation per identical request: an early preview that fails before trading opens would
+  otherwise make every identical preview after it fail. The difference is about 10⁻¹⁸ tokens per preview.
+- The first clean preview is executed through a process that is already connected.
+- `baw` itself runs unmodified inside each process; the launcher only accepts `contract-call preview` and
+  `contract-call execute`, and never reads the wallet session.
+- The preview gate, the cutoff, and "exactly one execute" are unchanged.
+
+**Defaults.** On for Blitz mints (`blitz … --yes`, `blitz auto`). Off for ordinary `buy` and `sell`, where the
+user normally reviews each preview, so a second doesn't matter. To use it there, the user must turn it on:
+`buy … --fast --yes` or `sell … --fast --yes` (rule 3a) previews once, passes the strict gate (buy: Router
+target, at most the quoted stake plus fees in USDT; sell: at least the quoted minimum USDT in, only the sold
+outcome tokens out, at most the sold amount; no risks, approvals or App confirmation) and executes at once
+over a warm connection. If an approval is needed first, it prints it and sends nothing. `--fast` without
+`--yes` changes nothing, and `--yes` needs `--fast` typed on the same command. Approvals and claims never use
+fast send. `BAW_42_FAST=on|off` sets the default for Blitz; a flag wins over it. It never turns on auto-send for
+ordinary trades.
+
+**Turning it off.** `--no-fast` (or `BAW_42_FAST=off`) makes each call open its own connection again. Before
+the user turns it off for Blitz, tell them the trade-off: the mint lands about 1–2 s later, so under the
+Live clock it can miss the base price (the mint reverts and the gas is spent), or, sent in the premium or
+Live seconds, pay a higher premium. The skill prints the same warning.
+
+### Blitz commands
 
 Both commands take `<picks>`. Use a tokenId (`2`), list (`1,4`), `all`, `random` or `random:N` for N
 distinct random outcomes. Only explicit IDs accept stakes. With a default of 0.5 USDT, `1:2,4` and
@@ -183,10 +352,9 @@ distinct random outcomes. Only explicit IDs accept stakes. With a default of 0.5
 are invalid. Missing IDs or too few outcomes for a sample abort single-round entry and skip the
 entire round in auto. Run the explicit `--yes` command printed by `--quote` to pin a random draw.
 
-One pick uses a Router swap. Multiple picks use one atomic Router multicall with a separate quote,
-10% slippage floor and both fees on each swap. If any swap fails, the entire mint reverts.
+One pick uses a Router swap; multiple picks use one atomic Router multicall (see above).
 
-- There is no time to confirm inside the window, so `blitz … --round <roundId> --market <address> --yes` previews and executes
+- There is no time to confirm inside pre-trade, so `blitz … --round <roundId> --market <address> --yes` previews and executes
   on its own, **only if the preview passes a strict gate** (expected target, at most the round cost in USDT
   spent, no risks, no allowance or authority changes, no App confirmation). Then it waits for settlement and
   claims only the winning pick’s newly minted tokens (the claim must pay at least the payout a read-only simulation expects; otherwise
@@ -204,7 +372,8 @@ One pick uses a Router swap. Multiple picks use one atomic Router multicall with
 
 `blitz auto` enters one round after another, with the same preview gate as single-round Blitz on every
 mint and claim. Rounds are identified by market because Blitz round IDs restart daily at 00:00 UTC.
-Every limit that involves money is required; there are no defaults.
+Every limit that involves money is required; there are no defaults. Before the first `--live` run, go
+through the user's plan with them (see "Help the user set their own strategy").
 
 | Flag | Meaning |
 |---|---|
@@ -222,7 +391,7 @@ For `all`, check the total against the budget each round. Fixed totals above bud
 It also stops on session expiry (`session_expired`), in live mode on low or unreadable BNB (`low_gas` or `gas_unknown`, warnings in dry runs), when the USDT allowance or balance is below the round cost (it never approves on its own; it
 prints `approve <max rounds × maximum round cost>`, using the largest observed cost for `all`), 3 rounds in a row are skipped, the wallet lock is lost, a send's
 outcome is unknown, no round is listed, or on an error outside a round. A problem with one round (bad
-data, failed quote, 3 non-clean previews) skips that round. In a dry run, a short allowance or balance only
+data, failed quote, unreadable price clock, no clean preview before the cutoff, 3 executes rejected before broadcast) skips that round. In a dry run, a short allowance or balance only
 emits a `warning` and the rehearsal continues. Ctrl-C (SIGINT/SIGTERM) stops new entries, finishes any send in progress, then
 claims winners; a second Ctrl-C exits as soon as any send in progress resolves and lists what is still pending.
 
@@ -242,7 +411,10 @@ confirm a new one. Unfinished rounds from an earlier session are
 watched and claimed by the next one and reported under `carriedOver` (relay those too).
 
 Each `quote` gives `cost` and `legs` with token IDs, names, stakes, outputs, minimums and fees.
-Each `settled` gives `winningToken`, `picked`, `cost`, `expectedPayout` and the cost-based `win` result.
+A mint's `sent` gives `previewMs`, `executeMs`, `broadcastAt` (seconds after trading opened) and `previews`;
+each `quote` also gives `baseEnd`, the price `schedules` and `seeds: true` when the picks cover every outcome.
+Each `settled` gives `winningToken`, `picked`, `cost`, `expectedPayout`, `pickWon` (one of the picks won) and the
+cost-based `win` result (payout ≥ cost; a seeding round usually has `pickWon: true` and may still have `win: false`).
 Output is one JSON object per line: `start`, `round_selected`, `quote`, `preview`, `sent`, `skipped`,
 `settled`, `claim`, `reconcile_required`, `send_error`, `exit_after_send`, `start_refused`, `warning`, `stop`, `summary` (entered, won, lost, skipped, staked, claimed, net PnL, unclaimed).
 Relay the `stop` reason, any `warning`, and the summary to the user, including every unclaimed `claim`
@@ -250,7 +422,7 @@ command and every unsettled round. If a start is refused over the lock, tell the
 never delete it yourself.
 
 **Warning to give the user before `--live`:** picks have no edge; every round pays the protocol fee
-(about 1%) plus the 0.40% integrator fee, so expect to lose over many rounds. Only the loss budget limits
+(about 1%), so expect to lose over many rounds. Only the loss budget limits
 how much. It runs only while the process (and the wallet session) stay alive. Developer Mode's daily
 limit still applies. This is not investment advice.
 
@@ -273,19 +445,20 @@ limit still applies. This is not investment advice.
 
 ## Fees and pricing
 
-- **Bonding curve.** Buying pushes an outcome's price up, selling pushes it down. Price is not probability.
+- **Event markets:** prices move up and down along a bonding curve as people buy and sell.
+  **Blitz / Token Race** is mint-only: you can't sell. Price is not probability.
 - **Slippage** sets the minimum received; past it the transaction reverts instead of filling worse.
   Default 5% (Blitz 10%).
-- **Protocol fee**: set by 42's contracts, about 1% per trade in testing (Blitz 1%).
-- **Integrator fee**: **0.40% (40 bps)** on every buy and sell by default, paid to the integrator that
-  Binance Agentic Wallet trades use. Users may change it with `INTEGRATOR_ADDRESS` /
-  `INTEGRATOR_FEE_BPS` (whole bps, 0–1000; `INTEGRATOR_FEE_BPS=0` turns it off).
+- **Protocol fee**: set by 42's contracts and shown in every quote.
+- **Integrator fee**: **none** by default; quotes show `0 USDT integrator (none)`. Users may add one with
+  `INTEGRATOR_ADDRESS` / `INTEGRATOR_FEE_BPS` (whole bps, 0–1000; above 0 needs an address).
 - **Settlement**: payout per winning token = total market pool ÷ winning token supply. It can be above
   or below 1 USDT. Losing outcomes pay 0.
 
-## Market lifecycle
+## Event market lifecycle
 
-`live` (trading open) → `ended` (trading closed) → `resolved` (winner set) → `finalised` (claimable).
+`live` (trading open) → `ended` or `pending_resolution` (trading closed) → `resolved` (winner proposed, can be
+disputed) → `finalised` (winners can claim).
 
 ## Troubleshooting
 
@@ -318,7 +491,7 @@ limit still applies. This is not investment advice.
 | Limitation | Detail |
 |---|---|
 | No edge | Nothing here predicts outcomes. Price is not probability, and fees are paid on every trade |
-| Fees and redeem tax | About 1% protocol fee plus the 0.40% integrator fee per trade; selling before resolution also pays a redeem tax |
+| Fees and redeem tax | About 1% protocol fee per trade (no integrator fee by default); selling before resolution also pays a redeem tax, which rises steeply late in a market (see "Selling early: the redeem-tax kink") |
 | Resolution is final | Markets resolve by each market's oracle and rules. Resolution, once final, cannot be reversed. 42 may void a market (e.g. ambiguous criteria) and refund pro rata |
 | Thin curves | Large trades move the price; the slippage floor makes them revert rather than fill worse |
 | Blitz is buy-only | No exit before the round settles. Losing picks expire worthless |
@@ -335,9 +508,9 @@ limit still applies. This is not investment advice.
   Positions on losing outcomes pay nothing.
 - On-chain transactions are **final and irreversible**. Smart contracts, oracles, the 42 API, the Binance
   Agentic Wallet and this software can all have defects or change behaviour.
-- Event contracts may be regulated as gambling, securities or derivatives where you live. 42.space's
-  [Terms of Use](https://docs.42.space/legal/terms-of-use) apply to every trade, including its list of
-  restricted countries. You are responsible for complying with the laws that apply to you.
+- **42.space's Terms of Use apply to every trade:** https://docs.42.space/legal/terms-of-use . The user
+  agrees to them before their first trade (rule 0). You are responsible for complying with the laws that
+  apply to you.
 - This software is provided **as is, without warranty** of any kind (see `LICENSE`). To the extent
   the law allows, no liability is accepted for any loss arising from its use.
 - **You are solely responsible** for what you trade, the amounts and limits you choose, and any funds you

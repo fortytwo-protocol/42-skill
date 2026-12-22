@@ -1,7 +1,59 @@
+import { fastOptions } from "./fast-send.ts";
 import { randomInt } from "node:crypto";
 import type { JournalRound } from "./blitz-lock.ts";
 import { maxUint256, parseUnits, type Address } from "viem";
 import { fmt, safeText, parseTokenId } from "./baw42-core.ts";
+
+export type BlitzTiming = { tradingStart: number; raceStart?: number; tradingEnd: number; raceEnd: number };
+export type PriceProbe = { t: number; price: bigint };
+
+export function blitzTiming(round: BlitzTiming) {
+  const { tradingStart, raceStart, tradingEnd, raceEnd } = round;
+  if (raceStart === undefined || ![tradingStart, raceStart, tradingEnd, raceEnd].every(Number.isSafeInteger)
+      || !(tradingStart < raceStart && raceStart <= tradingEnd && tradingEnd <= raceEnd)) {
+    throw new Error("invalid Blitz round timing: expected safe integers tradingStart < raceStart <= tradingEnd <= raceEnd");
+  }
+  return { tradingStart, raceStart, tradingEnd, raceEnd };
+}
+
+export function blitzSchedule(round: BlitzTiming, probes: PriceProbe[]) {
+  const { tradingStart, tradingEnd, raceEnd } = blitzTiming(round);
+  const prices = new Map(probes.map(p => [p.t, p.price]));
+  function read(t: number) {
+    const price = prices.get(t);
+    if (typeof price !== "bigint" || price <= 0n) throw new Error(`missing or non-positive Blitz price at ${t}`);
+    return price;
+  }
+  const basePrice = read(tradingStart);
+  // A round that already opens above the price just before it has no base-price window we can trust.
+  if (read(tradingStart - 1) !== basePrice) throw new Error("Blitz price at trading open differs from the second before; cannot identify the base price");
+  let baseEnd = tradingEnd;
+  const steps: PriceProbe[] = [];
+  for (let t = tradingStart; t < tradingEnd; t++) {
+    const price = read(t);
+    if (baseEnd === tradingEnd) {
+      if (price < basePrice) throw new Error("Blitz price fell before the first premium");
+      if (price > basePrice) baseEnd = t;
+    }
+    if (steps.at(-1)?.price !== price) steps.push({ t, price });
+  }
+  // The curve's price table ends at raceEnd (reading raceEnd itself reverts), so check its last second.
+  const raceEndPrice = read(raceEnd - 1);
+  if (raceEndPrice <= basePrice) throw new Error("Blitz price did not rise by the end of the race; BSC_RPC may have ignored the time override");
+  return { basePrice, baseEnd, steps, raceEndPrice };
+}
+
+export function blitzWindow(round: BlitzTiming, baseEnd: number) {
+  const { tradingStart, raceStart, tradingEnd, raceEnd } = blitzTiming(round);
+  if (!Number.isSafeInteger(baseEnd) || baseEnd <= tradingStart || baseEnd > tradingEnd)
+    throw new Error("invalid Blitz base-price cutoff");
+  // Previews start at tradingStart: one simulated on a block from before the round is not clean, and a clean
+  // one proves the chain has opened, so execute may follow at once. Keep a second for inclusion at close.
+  const entryStart = tradingStart;
+  const entryEnd = baseEnd - 1;
+  return { baseStart: tradingStart, baseEnd, raceStart, tradingEnd, raceEnd, hasLive: raceStart < tradingEnd,
+    entryStart, entryEnd, usable: entryStart < entryEnd };
+}
 
 export const ENTRY_LEAD_SECONDS = 8;
 export const QUOTE_LEAD_SECONDS = 60;
@@ -86,7 +138,8 @@ export function selectLegs(plan: PickPlan, outcomes: { tokenId: string; name: st
   return { legs, cost: legs.reduce((sum, leg) => sum + leg.stake, 0n) };
 }
 
-export function parseAuto(args: string[]) {
+export function parseAuto(argv: string[]) {
+  const { args, mintFast, fast } = fastOptions(argv);
   const flags = new Map<string, string>();
   const confirm = "Use --confirm-budget <usdt> equal to --budget to confirm the amount you can lose";
   for (let i = 0; i < args.length; i++) {
@@ -116,7 +169,7 @@ export function parseAuto(args: string[]) {
   const pick = parsePicks(raw, flags.get("--stake"));
   if (pick.cost > budget) throw new Error("round cost exceeds --budget");
   const minBnb = money(flags.get("--min-bnb") ?? "0.001", "--min-bnb");
-  return { minBnb, reconciled: flags.has("--reconciled"), budget, live, pick, maxRounds: count("--max-rounds"), maxLosses: count("--max-losses") } as const;
+  return { mintFast, fast, minBnb, reconciled: flags.has("--reconciled"), budget, live, pick, maxRounds: count("--max-rounds"), maxLosses: count("--max-losses") } as const;
 }
 
 export type Entry = { id: string; market: Address; legs: Leg[]; cost: bigint; raceEnd: number; winner?: Leg };
