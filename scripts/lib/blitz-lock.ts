@@ -96,15 +96,20 @@ function processStart(pid: number) {
   } catch { return null; }
 }
 
+// Creates the per-user state folder and refuses one that is not a 0700 directory owned by the user.
+export function secureStateDir(dir = stateDir()) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o7777) !== 0o700)
+    throw new Error(`Unsafe state directory ${dir} (requires owner and mode 0700)`);
+}
+
 const PRUNE_AFTER_SECONDS = 7 * 24 * 3600;
 
 export function lockWallet(wallet: Address, dir = stateDir(), reconciled = false,
   beforeTakeover?: () => void, start = processStart, afterUnlink?: () => void,
   now = () => Math.floor(Date.now() / 1000)) {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const stat = lstatSync(dir);
-  if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o7777) !== 0o700)
-    throw new Error("Unsafe Blitz state directory (requires owner and mode 0700)");
+  secureStateDir(dir);
   const base = join(dir, `42space-blitz-auto-${wallet.toLowerCase()}`);
   const path = base + ".lock", journal = base + ".json";
   const guard = path + ".recover";

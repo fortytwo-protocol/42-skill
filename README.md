@@ -82,9 +82,10 @@ separate minimum per outcome. If one fails, all swaps revert.
 | `baw` CLI, `@binance/agentic-wallet` 1.13.3 (Node 18+) | The Agentic Wallet: preview, sign, broadcast |
 | The `binance-agentic-wallet` skill (for agents) | How to sign in and use `baw` |
 
-No root access, no key material, no telemetry. The only files written are `blitz auto`'s lock and journal,
-in a per-user 0700 state directory (see `SECURITY.md`). The script starts only `baw`, plus `ps` for `blitz auto`
-lock checks (argument arrays, no shell).
+No root access, no key material, no telemetry. The only files written are `blitz auto`'s lock and journal and
+the Terms acceptance record, in a per-user 0700 state directory (see `SECURITY.md`). The script starts only `baw`,
+plus `node` for fast send, `npm view` for `check` and `ps` for `blitz auto` lock checks (argument arrays, no
+shell).
 
 ## Before you trade
 
@@ -94,7 +95,7 @@ lock checks (argument arrays, no shell).
 - **Selling early can cost far more than the fee.** Sells before resolution pay a redeem tax that is small
   for most of a market's life and rises steeply late in it (the "kink"), up to most of the position's value.
   Every buy prints what selling straight back would return, and warns when that loses 10% or more.
-- **Fees.** Each buy and sell pays only 42's protocol fee (about 1%); the skill adds no integrator fee by
+- **Fees.** Each buy and sell pays only 42's protocol fee, shown in every quote; the skill adds no integrator fee by
   default. Every quote prints the fee. An integrator fee can be added with `INTEGRATOR_ADDRESS` /
   `INTEGRATOR_FEE_BPS` in `.env`.
 - **Use a small wallet.** Developer Mode, which 42 trades need, is refused above Binance's balance cap anyway.
@@ -102,7 +103,8 @@ lock checks (argument arrays, no shell).
 Nothing here is investment advice. Read the **Known limitations** and **Disclaimer** sections in
 [`SKILL.md`](SKILL.md) before trading. Trading is subject to 42.space's
 [Terms of Use](https://docs.42.space/legal/terms-of-use); the skill asks the user to agree to them before
-their first trade, and refuses to trade until they have.
+their first trade, and refuses to trade until they have. Using this skill or its code to trade on or interact
+with 42.space, with or without an agent, means you accept those Terms.
 
 ## Environment
 

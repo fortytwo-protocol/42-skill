@@ -10,7 +10,7 @@ description: |
 license: MIT
 metadata:
   author: 42.space
-  version: '1.1.0'
+  version: '1.1.1'
   requiredCliVersion: '1.13.3'
   requires:
     skills:
@@ -41,8 +41,9 @@ risk checks) and then `baw contract-call execute`. See `SECURITY.md` for the ful
 
 0. **Before the user's first trade, get their agreement to 42.space's Terms of Use.** Show them the link,
    https://docs.42.space/legal/terms-of-use , and ask in these words or equivalent: "Trading on 42.space
-   through this skill is subject to 42.space's Terms of Use. Please read them. Do you agree?" Only after an
-   explicit yes, run `bun scripts/baw-42.ts terms accept`, which records the agreement on this machine.
+   through this skill is subject to 42.space's Terms of Use, including who may use 42.space (age and
+   location). Please read them. Do you agree, and do you meet those requirements?" Only after an
+   explicit yes to both, run `bun scripts/baw-42.ts terms accept`, which records the agreement on this machine.
    Never run it yourself without that yes, and never summarise or interpret the Terms for the user: point
    them to the document. Until it is recorded, every trading command refuses (read-only ones still work).
    If the user says no, don't trade for them.
@@ -155,7 +156,7 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 | `blitz rounds` | Upcoming Blitz rounds |
 | `blitz <picks> <usdt> [--round <roundId>] --quote` | Quote a round at least 60 s away (or the given round, if more than 8 s away) and print the exact `--yes` command; sends nothing, doesn't wait. |
 | `blitz <picks> <usdt> --dry-run` | Rehearse the next round: previews, never sends |
-| `blitz <picks> <usdt> --round <roundId> --market <address> --yes` | Enter that round and claim if it wins. **Sends without asking** (rule 2). Run it as `--quote` printed it; `--market` is optional only for older commands. |
+| `blitz <picks> <usdt> --round <roundId> --market <address> --yes` | Enter that round and claim if it wins. **Sends without asking** (rule 2). Run it exactly as `--quote` printed it; `--yes` refuses without `--market`. |
 | `blitz auto --pick <picks> [--stake <usdt>] --budget <usdt> --max-rounds <n> --max-losses <n> [--min-bnb <bnb>]` | Rehearse automatic trading: previews each round inside its window, never sends, counts every round as lost |
 | `… same … --live --confirm-budget <usdt>` | Trade round after round until a limit stops it. **Sends without asking** (rule 3). |
 
@@ -196,9 +197,10 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 
 ### Selling early: the redeem-tax kink
 
-Selling before a market resolves pays a **redeem tax** on top of the two ~1% fees. The tax is not flat:
+Selling before a market resolves pays a **redeem tax** on top of the buy and sell fees. The tax is not flat:
 
-- For most of a market's life it is small, so a buy sold straight back costs about 2% in total.
+- For most of a market's life it is small: in testing, a buy sold straight back cost about 2% in total. Each
+  buy prints the real figure for that market.
 - Late in the market, after the curve's **kink**, the tax rises steeply, up to most of the position's value
   near the end. In testing, 0.5 USDT bought and sold straight back returned about 0.49 USDT on a market
   before its kink and about 0.24 USDT on one past it.
@@ -253,7 +255,7 @@ mode print them.
 | **Race** | See the quote | The assets race to the finish. |
 | **Settlement** | Closed | The price feed decides the winner; winners claim. |
 
-Fees: each mint pays 42's protocol fee on top of the stake, shown in every quote. Price is not probability.
+Fees: 42's protocol fee is taken out of the stake and shown in every quote. Price is not probability.
 
 ### Risks to tell the user
 
@@ -340,9 +342,8 @@ fast send. `BAW_42_FAST=on|off` sets the default for Blitz; a flag wins over it.
 ordinary trades.
 
 **Turning it off.** `--no-fast` (or `BAW_42_FAST=off`) makes each call open its own connection again. Before
-the user turns it off for Blitz, tell them the trade-off: the mint lands about 1–2 s later, so under the
-Live clock it can miss the base price (the mint reverts and the gas is spent), or, sent in the premium or
-Live seconds, pay a higher premium. The skill prints the same warning.
+the user turns it off for Blitz, tell them the trade-off: the mint lands about 1–2 s later, so it is more likely
+to miss the base price and revert, costing only gas. The skill prints the same warning.
 
 ### Blitz commands
 
@@ -422,7 +423,7 @@ command and every unsettled round. If a start is refused over the lock, tell the
 never delete it yourself.
 
 **Warning to give the user before `--live`:** picks have no edge; every round pays the protocol fee
-(about 1%), so expect to lose over many rounds. Only the loss budget limits
+(shown in every quote), so expect to lose over many rounds. Only the loss budget limits
 how much. It runs only while the process (and the wallet session) stay alive. Developer Mode's daily
 limit still applies. This is not investment advice.
 
@@ -491,7 +492,8 @@ disputed) → `finalised` (winners can claim).
 | Limitation | Detail |
 |---|---|
 | No edge | Nothing here predicts outcomes. Price is not probability, and fees are paid on every trade |
-| Fees and redeem tax | About 1% protocol fee per trade (no integrator fee by default); selling before resolution also pays a redeem tax, which rises steeply late in a market (see "Selling early: the redeem-tax kink") |
+| Fees and redeem tax | 42's protocol fee on every trade, shown in each quote (no integrator fee by default); selling before resolution also pays a redeem tax, which rises steeply late in a market (see "Selling early: the redeem-tax kink") |
+| Tied results | A market can resolve to several winning outcomes (a tie; none so far). This version cannot claim one: if a market resolves to anything other than exactly one of its outcomes, `claim`, `blitz` and `blitz auto` stop and say so (never "lost"); tell the user to check the market on 42.space |
 | Resolution is final | Markets resolve by each market's oracle and rules. Resolution, once final, cannot be reversed. 42 may void a market (e.g. ambiguous criteria) and refund pro rata |
 | Thin curves | Large trades move the price; the slippage floor makes them revert rather than fill worse |
 | Blitz is buy-only | No exit before the round settles. Losing picks expire worthless |
@@ -509,7 +511,8 @@ disputed) → `finalised` (winners can claim).
 - On-chain transactions are **final and irreversible**. Smart contracts, oracles, the 42 API, the Binance
   Agentic Wallet and this software can all have defects or change behaviour.
 - **42.space's Terms of Use apply to every trade:** https://docs.42.space/legal/terms-of-use . The user
-  agrees to them before their first trade (rule 0). You are responsible for complying with the laws that
+  agrees to them before their first trade (rule 0). Using this skill or its code to trade on or interact with
+  42.space, by any route, means accepting them. You are responsible for complying with the laws that
   apply to you.
 - This software is provided **as is, without warranty** of any kind (see `LICENSE`). To the extent
   the law allows, no liability is accepted for any loss arising from its use.

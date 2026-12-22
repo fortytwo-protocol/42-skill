@@ -207,9 +207,8 @@ before you commit.
 
 ### Fees
 
-- Regular markets: about 1% per trade in our test (0.0099 USDT on a 1 USDT buy). The rate is set by 42's
-  contracts, so go by the `fee` line in each quote, which comes from 42's own simulation.
-- Blitz: 1.0% protocol fee.
+- Every buy and sell pays 42's protocol fee, taken out of the stake. The rate is set by 42's contracts and can
+  change, so go by the `fee` line in each quote, which comes from 42's own simulation.
 - Integrator fee: none. `baw-42.ts` adds nothing on top of 42's protocol fee; quotes show `0 USDT integrator (none)`.
   To add one, set `INTEGRATOR_ADDRESS` and `INTEGRATOR_FEE_BPS` in `.env`.
 
@@ -352,8 +351,8 @@ and the round's whole USDT pool goes to holders of the winner, pro rata. Read "B
 There's no time to preview and confirm by hand inside pre-trade, so the `blitz` command does it for you: it
 builds the trade before the round, previews when trading opens, and **sends only if the preview is clean**
 (simulation OK, no risks, no App confirmation needed) **and the base price still applies**. It starts no send
-from a second before the round's clock shows the premium; a transaction that still lands late fills at most
-10% worse than quoted or reverts. Then it waits for settlement and claims if you won. Sending needs
+from a second before the round's clock shows the premium; a transaction that still lands late reverts if
+buying has closed or the price has moved past its 10% floor, costing only gas. Then it waits for settlement and claims if you won. Sending needs
 `--round <roundId>` (from `--quote` or `blitz rounds`), so it can only ever enter the round you chose. It only
 starts if more than 8 seconds are left before that round opens; if setup runs late and the base price ends
 first, nothing is sent.
@@ -367,7 +366,7 @@ bun scripts/baw-42.ts blitz rounds                        # upcoming rounds
 bun scripts/baw-42.ts approve 5
 
 bun scripts/baw-42.ts blitz random 1 --quote              # quote a round >= 60 s away; prints the exact command, e.g.
-bun scripts/baw-42.ts blitz 4:1 1 --round <roundId> --yes #   (random is drawn once; the command fixes the pick)
+bun scripts/baw-42.ts blitz 4:1 1 --round <roundId> --market <address> --yes #   (random is drawn once; the command fixes the pick)
 
 # optional, once: a full rehearsal. It waits for its round's window and previews inside it, sending nothing.
 #   That round has started when it ends, so quote a new round before entering.
@@ -394,7 +393,7 @@ the quote printed to keep that draw.
 Things we learned:
 
 - Preview plus execute took about 3–5 seconds in our tests; mints landed 3–8 seconds after trading opened. A short
-  base-price window can be missed. Then nothing is sent; a mint that lands late fills at most 10% worse than quoted or reverts (gas only).
+  base-price window can be missed. Then nothing is sent; a mint that lands late reverts if buying has closed or the price has moved past its 10% floor (gas only).
 - One Router multicall mints all picks atomically. Each swap has its own 10% floor. If one fails,
   the entire mint reverts. Only newly received winning tokens are claimed. Round net excludes gas.
 - Rounds settle about 12–16 seconds after the race ends.
@@ -433,7 +432,7 @@ bun scripts/baw-42.ts blitz auto --pick random --stake 1 --budget 5 --max-rounds
   with `--min-bnb`). Rounds already entered are still claimed.
 - Don't wrap it in anything that restarts it automatically (launchd, systemd, a shell loop): each restart
   would start a fresh loss budget you never confirmed.
-- **Expect to lose over many rounds**: picks have no edge, and each round pays about 1.4% in fees.
+- **Expect to lose over many rounds**: picks have no edge, and each round pays the protocol fee shown in the quote.
 
 ---
 

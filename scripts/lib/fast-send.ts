@@ -1,6 +1,6 @@
 export const WARM_SEND_LEAD_MS = 200;
 export const COLD_SEND_LEAD_MS = 1000;
-export const FAST_WARNING = "Fast send is off: each preview and execute opens a new connection to Binance (about 1 s each on a typical network), so the mint lands later. Under the Live clock it can miss the base price (the mint reverts and gas is spent) or, if sent in the premium or Live seconds, pay a higher premium.";
+export const FAST_WARNING = "Fast send is off: each preview and execute opens a new connection to Binance (about 1 s each on a typical network), so the mint lands later. It is then more likely to miss the base price and revert, costing only gas.";
 
 export function fastOptions(argv: string[], env = process.env.BAW_42_FAST) {
   const flags = argv.filter(a => a === "--fast" || a === "--no-fast");

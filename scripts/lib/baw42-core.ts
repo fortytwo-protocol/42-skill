@@ -46,6 +46,16 @@ export function parseTokenId(raw: string | undefined): bigint {
   return BigInt(raw);
 }
 
+// The resolved answer is a bitmask of winning outcome IDs (1, 2, 4, ...), so a tie sets several bits. Ties have not
+// happened yet; until their payout is verified, anything but exactly one outcome stops rather than reading as
+// "lost" or "nothing to claim".
+export function resolvedWinner(m: { resolvedAnswer: string | null; outcomes?: { tokenId: unknown }[] }): bigint {
+  const raw = String(m.resolvedAnswer ?? "");
+  const ids = (m.outcomes ?? []).map(o => String(o?.tokenId));
+  if (/^\d+$/.test(raw) && ids.includes(String(BigInt(raw)))) return BigInt(raw);
+  throw new Error(`the market resolved to "${safeText(raw, 40)}", which is not one of its outcomes (several winning outcomes, a tie, which this version cannot claim). Nothing was claimed; check the market on 42.space before doing anything else`);
+}
+
 export function assertSupportedMarketVersion(version: number | bigint, market: Address): void {
   if (version !== 2 && version !== 2n) {
     throw new Error(`${market} has unsupported market version ${version} (only V2 is supported)`);

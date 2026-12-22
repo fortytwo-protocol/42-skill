@@ -69,8 +69,10 @@ function fixture(dir = tempDir(), reconciled = false, start = 0) {
     },
     outcomes: async market => {
       const r = rounds.find(x => x.marketAddress === market)!;
-      return { question: "", status: now() >= r.raceEnd + 14 ? "finalised" : "open",
-        resolvedAnswer: wins.has(r.roundId) ? "0" : "1", outcomes: [{ tokenId: "0", name: "A" }] };
+      const finalised = now() >= r.raceEnd + 14;
+      // A loss resolves to tokenId 1, which must be one of the market's outcomes; entry only offers tokenId 0.
+      return { question: "", status: finalised ? "finalised" : "open", resolvedAnswer: wins.has(r.roundId) ? "0" : "1",
+        outcomes: [{ tokenId: "0", name: "A" }, ...(finalised ? [{ tokenId: "1", name: "B" }] : [])] };
     },
     simulateClaim: async () => 2n * unit,
     simPayout: async () => 0n,
@@ -1652,4 +1654,14 @@ test("auto executes once after cached pre-open mint failures", async () => {
   expect(inputs.length).toBe(failed.size + 1);
   expect(new Set(inputs).size).toBe(inputs.length);
   expect(f.calls).toEqual(["preview", "execute"]);
+});
+
+test("a winner that is not one of the outcomes (a tie) leaves the round pending, never lost", async () => {
+  const f = fixture();
+  const outcomes = f.deps.outcomes;
+  f.deps.outcomes = async m => { const r = await outcomes(m); return r && { ...r, resolvedAnswer: r.status === "finalised" ? "3" : r.resolvedAnswer }; };
+  const summary = await f.run({ maxRounds: 1 });
+  expect(summary.lost).toBe(0);
+  expect(summary.pending).toHaveLength(1);
+  expect(f.events.find(e => e.event === "settled")).toBeUndefined();
 });

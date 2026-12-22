@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cmdTerms, dispatch } from "./baw-42.ts";
 import { acceptTerms, termsAccepted, TERMS_URL } from "./lib/terms.ts";
 
-const refusal = "Before the first trade, the user must agree to 42.space's Terms of Use: https://docs.42.space/legal/terms-of-use . Ask them; only after they agree, run: bun scripts/baw-42.ts terms accept";
+const refusal = "Before the first trade, the user must agree to 42.space's Terms of Use: https://docs.42.space/legal/terms-of-use . Ask them to agree and to confirm they meet its eligibility requirements (age and location); only after they say yes to both, run: bun scripts/baw-42.ts terms accept";
 let root: string, dir: string, file: string;
 let previous: string | undefined;
 
@@ -91,4 +91,11 @@ test("only valid JSON matching the current URL counts", () => {
   }
   writeFileSync(file, JSON.stringify({ url: TERMS_URL }));
   expect(termsAccepted()).toBe(true);
+});
+
+test("terms accept refuses a state folder that is not mode 0700", () => {
+  mkdirSync(dir, { mode: 0o755 });
+  chmodSync(dir, 0o755);
+  expect(() => acceptTerms()).toThrow("requires owner and mode 0700");
+  expect(termsAccepted()).toBe(false);
 });

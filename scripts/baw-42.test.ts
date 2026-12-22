@@ -40,7 +40,7 @@ for (const [command, args] of [
   [cmdBuy, [market, "1", "10"]],
   [cmdSell, [market, "1"]],
   [cmdClaim, [market]],
-  [cmdBlitz, ["random", "10", "--round", "3", "--yes"]],
+  [cmdBlitz, ["random", "10", "--round", "3", "--market", market, "--yes"]],
 ] as const) {
   for (const fail of [true, false]) {
     const reason = fail ? "reader failed" : "unsupported market version";
@@ -57,10 +57,13 @@ test("Blitz never substitutes another round for a missing, ambiguous or late pin
   const deps = fakes();
   const args = ["1", "10", "--yes"];
   await expect(cmdBlitz(args, deps)).rejects.toThrow("blitz rounds or --quote");
+  // Round IDs restart daily: --yes without --market is refused before any API call.
+  await expect(cmdBlitz([...args, "--round", "3"], deps)).rejects.toThrow("--yes requires --market");
+  args.push("--market", market);
   await expect(cmdBlitz([...args, "--round", "2", "--round", "3"], deps)).rejects.toThrow("one --round");
   expect(deps.upcomingRounds).not.toHaveBeenCalled();
   await expect(cmdBlitz([...args, "--round", "4"], deps)).rejects.toThrow("not found");
-  await expect(cmdBlitz([...args, "--round", "1"], deps)).rejects.toThrow("8 seconds");
+  await expect(cmdBlitz([...args.slice(0, -1), wallet, "--round", "1"], deps)).rejects.toThrow("8 seconds");
   expect(deps.readVersion).not.toHaveBeenCalled();
   expect(deps.blocked).not.toHaveBeenCalled();
 });
@@ -89,7 +92,7 @@ test("Blitz refuses a pinned round ID that the API lists more than once", async 
     { roundId: 3, marketAddress: market, tradingStart: now + 120 },
     { roundId: 3, marketAddress: wallet, tradingStart: now + 160 },
   ].map((r) => ({ ...r, raceStart: r.tradingStart + 10, tradingEnd: r.tradingStart + 10, raceEnd: r.tradingStart + 60 })));
-  await expect(cmdBlitz(["1", "10", "--round", "3", "--yes"], deps)).rejects.toThrow("more than once");
+  await expect(cmdBlitz(["1", "10", "--round", "3", "--market", market, "--yes"], deps)).rejects.toThrow("more than once");
   expect(deps.readVersion).not.toHaveBeenCalled();
   expect(deps.blocked).not.toHaveBeenCalled();
 });
@@ -192,7 +195,7 @@ for (const mode of ["--dry-run", "--yes"]) {
     const log = spyOn(console, "log").mockImplementation(() => {});
     const attempts: number[] = [];
     try {
-      await cmdBlitz(["1", "1", "--round", "3", mode], {
+      await cmdBlitz(["1", "1", "--round", "3", "--market", market, mode], {
         ...tradingDeps(),
         priceSchedule: async (_, __, r) => probes(r, 3),
         marketOutcomes: async () => ({ ...await tradingDeps().marketOutcomes(), outcomes: [{ tokenId: "1", name: "X\nY" }] }),
@@ -245,7 +248,7 @@ for (const source of ["failed", "fallback", "claim", "full"]) {
       return { status: "success" as const, blockNumber: 1n, gasUsed: 1n };
     });
     try {
-      await cmdBlitz(["1", "1", "--round", "3", "--yes"], {
+      await cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], {
         ...deps, simulateClaim, simPayout, receipt, exit,
         holding: async () => calls.length ? unit : 0n,
         marketOutcomes: async () => {
@@ -312,7 +315,7 @@ test("Blitz rejects missing, unsafe and misordered timing before market reads", 
     { raceEnd: undefined }, { tradingEnd: start }, { raceEnd: start + 9 },
     { tradingEnd: start + 0.5 }, { raceEnd: Number.MAX_SAFE_INTEGER + 1 },
   ]) {
-    await expect(cmdBlitz(["1", "1", "--round", "3", "--yes"], {
+    await expect(cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], {
       ...deps, upcomingRounds: async () => [{ ...round, ...invalid }],
     })).rejects.toThrow("invalid Blitz round timing");
   }
@@ -325,7 +328,7 @@ test("a late REST response cannot start a mint after the deadline", async () => 
   const clock = spyOn(Date, "now").mockImplementation(() => time);
   const deps = tradingDeps();
   try {
-    await cmdBlitz(["1", "1", "--round", "3", "--yes"], {
+    await cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], {
       ...deps,
       upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
       marketOutcomes: async () => { time = 20000; return deps.marketOutcomes(); },
@@ -390,7 +393,7 @@ test("sell, claim and wait use injected reads", async () => {
   expect(receipt).toHaveBeenCalledWith(hash);
 });
 
-for (const pin of [["--market", market], []]) test(`single round sends one multicall, claims only the winning delta and prints net${pin.length ? "" : " (legacy command without --market)"}`, async () => {
+for (const pin of [["--market", market]]) test(`single round sends one multicall, claims only the winning delta and prints net`, async () => {
   let time = 0, sends = 0;
   const clock = spyOn(Date, "now").mockImplementation(() => time);
   const log = spyOn(console, "log").mockImplementation(() => {});
@@ -439,7 +442,7 @@ test("single round rejects unavailable picks before preview or send", async () =
   const deps = tradingDeps();
   const start = Math.floor(Date.now() / 1000) + 60;
   for (const picks of ["1,4", "random:2"]) {
-    await expect(cmdBlitz([picks, "1", "--round", "3", "--yes"], {
+    await expect(cmdBlitz([picks, "1", "--round", "3", "--market", market, "--yes"], {
       ...deps, upcomingRounds: async () => [{ roundId: 3, marketAddress: market,
         tradingStart: start, raceStart: start + 10, tradingEnd: start + 10, raceEnd: start + 40 }],
     })).rejects.toThrow(/absent|exceeds outcomes/);
@@ -849,7 +852,7 @@ test("Blitz refuses an empty interval or unavailable clock before preview", asyn
   await expect(cmdBlitz(["1", "1", "--quote"], {
     ...deps, priceSchedule: async (_, __, r) => probes(r, 1),
   })).rejects.toThrow("no base-price window");
-  await expect(cmdBlitz(["1", "1", "--round", "3", "--yes"], {
+  await expect(cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], {
     ...deps, priceSchedule: async () => { throw Error("unsupported"); },
   })).rejects.toThrow("could not read Blitz round 3's price clock from BSC_RPC (it must support eth_call block overrides); nothing was sent");
   expect(deps.baw).not.toHaveBeenCalled();
@@ -861,7 +864,7 @@ for (const mode of ["--yes", "--dry-run"]) {
     const clock = spyOn(Date, "now").mockImplementation(() => time);
     const calls: string[] = [];
     try {
-      const { output } = await printed(() => cmdBlitz(["1,2", "0.5", "--round", "3", mode], {
+      const { output } = await printed(() => cmdBlitz(["1,2", "0.5", "--round", "3", "--market", market, mode], {
         ...tradingDeps(),
         marketOutcomes: async () => ({ ...await tradingDeps().marketOutcomes(),
           outcomes: [{ tokenId: "1", name: "A" }, { tokenId: "2", name: "B" }] }),
@@ -1009,7 +1012,7 @@ for (const mode of ["--yes", "--dry-run"]) test(`Blitz ${mode} previews at open 
   const calls: string[] = [];
   const inputs: string[] = [];
   try {
-    const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", mode, "--no-fast"], {
+    const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, mode, "--no-fast"], {
       ...tradingDeps(),
       upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
       sleep: async ms => { time += ms; },
@@ -1041,7 +1044,7 @@ test("Blitz --yes executes immediately when a clean preview arrives at +0.3s", a
   const clock = spyOn(Date, "now").mockImplementation(() => time);
   const calls: string[] = [];
   try {
-    await printed(() => cmdBlitz(["1", "1", "--round", "3", "--yes"], {
+    await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], {
       ...tradingDeps(),
       upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
       sleep: async ms => { time += ms; },
@@ -1249,7 +1252,7 @@ for (const late of [false, true]) {
     const clock = spyOn(Date, "now").mockImplementation(() => time);
     const calls: string[] = [];
     try {
-      const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--yes", "--fast"], {
+      const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes", "--fast"], {
         ...tradingDeps(),
         upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
         sleep: async ms => { time += ms + (late && time === 9800 && ms === 200 ? 9001 : 0); },
@@ -1277,7 +1280,7 @@ for (const mode of ["--yes", "--dry-run"]) test(`Blitz ${mode} escapes cached pr
   const inputs: string[] = [];
   const executions: string[] = [];
   try {
-    const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", mode], {
+    const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, mode], {
       ...tradingDeps(),
       upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
       sleep: async ms => { time += ms; },
@@ -1384,4 +1387,31 @@ test("exit override is limited to buy and sell", () => {
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--accept-exit-cost applies only to buy and sell");
   }
+});
+
+test("a winner that is not one of the market's outcomes (a tie) stops claim instead of reading as nothing to claim", async () => {
+  for (const resolvedAnswer of ["3", "1,2", "9"]) {
+    const deps = { ...manualDeps(), marketOutcomes: async () => ({ question: "Q", status: "finalised", resolvedAnswer,
+      outcomes: [{ tokenId: "1", name: "BTC" }, { tokenId: "2", name: "ETH" }, { tokenId: "4", name: "SOL" }] }) };
+    const { output } = await printed(async () => {
+      await expect(cmdClaim([market], deps)).rejects.toThrow("not one of its outcomes (several winning outcomes, a tie");
+    });
+    expect(output).not.toContain("Nothing to claim");
+  }
+});
+
+test("blitz --quote warns about a short allowance or balance and still quotes; --dry-run still refuses", async () => {
+  const deps = {
+    ...tradingDeps(), usdtAllowance: async () => 0n, usdtBalance: async () => 0n, baw: mock(), sleep: mock(),
+    upcomingRounds: async () => {
+      const tradingStart = Math.floor(Date.now() / 1000) + 120;
+      return [{ roundId: 3, marketAddress: market, tradingStart, raceStart: tradingStart + 10, tradingEnd: tradingStart + 10, raceEnd: tradingStart + 60 }];
+    },
+  };
+  const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--quote"], deps));
+  expect(output).toContain(`--round 3 --market ${market} --yes`);
+  expect(output).toContain("WARNING: Router allowance 0 < 1 USDT. Approve ahead of time: bun scripts/baw-42.ts approve 1. --yes will refuse");
+  expect(output).toContain("WARNING: USDT balance below round cost 1. --yes will refuse");
+  expect(deps.baw).not.toHaveBeenCalled();
+  await expect(cmdBlitz(["1", "1", "--round", "3", "--dry-run"], deps)).rejects.toThrow("Router allowance 0 < 1 USDT");
 });

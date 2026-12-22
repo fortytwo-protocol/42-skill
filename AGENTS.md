@@ -20,7 +20,7 @@ them to the `baw` CLI to preview/execute. Packaged for Binance's security review
 - Never add code that holds, derives or asks for a private key, mnemonic or PIN. Signing is only via `baw`.
 - Approvals are exact amounts, spender is always the 42 Router. Never unlimited.
 - Swap/claim receiver is always the user's own wallet. `value` is always 0.
-- Only `blitz --yes` and `blitz auto --live` may execute without a human; both must pass `cleanPreview`,
+- Only `blitz --yes`, `blitz auto --live` and `buy`/`sell --fast --yes` may execute without a human; all must pass `cleanPreview`,
   which fails closed. `blitz auto` money limits (stake, budget, max rounds, max losses) stay required with
   no defaults, and it never approves. Any new auto-execute path needs the same gate and a line in `SECURITY.md`.
 - Every market must pass `Router.isMarketVersion` before a transaction is built for it.

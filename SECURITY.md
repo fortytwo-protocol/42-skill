@@ -38,7 +38,7 @@ Not in scope: the `baw` CLI and the Agentic Wallet itself (Binance), and the 42.
 | `buy`, `sell`, `claim`, `approve` | **No.** It prints the `baw contract-call preview` command(s). The agent must run the preview, show the user the result and get explicit confirmation before running `execute`. |
 | `blitz <picks> <usdt> --quote` | No. Quotes only (no preview, no wait). |
 | `blitz <picks> <usdt> --dry-run` | No. Previews only. |
-| `blitz <picks> <usdt> --round <roundId> [--market <address>] --yes` | **Yes.** One mint in that exact round, plus one claim if a pick wins. Blitz's base-price window lasts only seconds, so confirmation happens before the command: `SKILL.md` rule 2 requires a quote (or dry run) of that round and the user's explicit yes to automatic execution of that round, picks, stakes and total cost. |
+| `blitz <picks> <usdt> --round <roundId> --market <address> --yes` | **Yes.** One mint in that exact round, plus one claim if a pick wins. Blitz's base-price window lasts only seconds, so confirmation happens before the command: `SKILL.md` rule 2 requires a quote (or dry run) of that round and the user's explicit yes to automatic execution of that round, picks, stakes and total cost. |
 | `buy … --fast --yes`, `sell … --fast --yes` | **Yes.** Exit cost of 10% or more or an unknown estimate blocks sending unless `--accept-exit-cost` is explicit. One trade, executed right after one preview passes the strict gate (buy: Router target, USDT out at most the quoted stake plus fees; sell: USDT in at least the quoted minimum, only the sold outcome tokens out, each at most its sold amount; no risks or authority changes, and no allowance change except the wallet's own Router allowance for USDT (buy) or the sold tokens (sell) going down as the trade spends it; App confirmation or BNB). No retry. Refuses `--yes` unless `--fast` is typed on the same command (`BAW_42_FAST=on` alone is not enough); prints the approval and sends nothing if one is needed. `SKILL.md` rule 3a requires the quote shown and the user's explicit yes to that trade being sent automatically. Approvals and claims never auto-send. |
 | `blitz auto …` without `--live` | No. Previews each round inside its window; never calls execute. |
 | `blitz auto … --live --confirm-budget <usdt>` | **Yes.** One mint per round, round after round, plus claims for winning tokens even in losing rounds, until a limit stops it (below). `SKILL.md` rule 3 requires a dry run, disclosure of picks, stakes and total round cost, and the user's explicit yes to automatic trading with that loss budget as a number; `--confirm-budget` must equal `--budget` or it refuses to start. |
@@ -75,7 +75,7 @@ unit tests pin. Execute errors that may have broadcast are never
 retried, so a slow or ambiguous response cannot cause a double send.
 
 **Blitz timing.** Blitz mints may only start while the round's on-chain price clock shows the base price
-(see Network calls). To land early, the skill starts previews when trading opens and launches another
+(see Network calls). To land early, the skill starts previews just before trading opens (see below) and launches another
 every 300 ms, with at most 3 outstanding. Previews only simulate and return a `requestId`; nothing is
 signed. The first preview that passes `cleanPreview` is checked again and is the only one executed; later
 responses are discarded. A preview that hangs is stopped after 5 s (an execute is never stopped: it may
@@ -177,7 +177,7 @@ Tests pin the Router, USDT and integrator values. Market addresses come from the
 
 Each buy and sell pays:
 
-1. **42's protocol fee**, set by the market contract (about 1% in testing; Blitz 1%).
+1. **42's protocol fee**, set by the market contract and taken out of the stake. Every quote prints it.
 2. **No integrator fee by default.** The Router takes an integrator and fee on every swap; the skill passes
    the zero address and 0 bps (`scripts/integrator.ts`), which the Router accepts. Users can opt in with
    `INTEGRATOR_ADDRESS` / `INTEGRATOR_FEE_BPS` (a fee above 0 needs a non-zero address; the Router caps it at
@@ -222,9 +222,13 @@ to start until the user checks `baw wallet tx-history --json` and re-runs with `
 entered are never entered again. A crash during lock takeover can leave the `.lock.recover` file, which blocks
 new sessions (fail closed; the error names it) until it is deleted. `<wallet>` is the lowercase wallet address.
 
-It starts only two processes, both with an argument array (no shell), so arguments cannot inject shell
-commands: `baw`, and, in `blitz auto` lock handling only, `ps -o lstart= -p <pid>` (fixed `PATH=/usr/bin:/bin`)
-to read a process's start time.
+It starts only these processes, all with an argument array (no shell), so arguments cannot inject shell commands:
+
+- `baw`
+- `node scripts/lib/baw-warm.mjs <baw entry>`, for fast send only
+- `npm view @binance/agentic-wallet version`, for `check` only
+- `ps -o lstart= -p <pid>` (fixed `PATH=/usr/bin:/bin`), for `blitz auto` lock handling only, to read a
+  process's start time
 
 ## Trust boundaries and known limitations
 
@@ -234,8 +238,8 @@ to read a process's start time.
     `sell`, `claim`, `blitz`, every `blitz auto` round): `Router.isMarketVersion(market)` must return `2`. A revert, a failed read
     or any other value stops the command (non-market addresses revert in testing).
   - This proves the address is a genuine 42 V2 market, **not** that it is the market the user meant. For
-    Blitz, the printed command uses `--round <roundId>` plus `--market <address>` to pin the quoted round.
-    The initial address comes from the API. Omitting `--market` leaves the daily round ID vulnerable to reuse.
+    Blitz, `--yes` requires `--round <roundId>` plus `--market <address>`, which pin the quoted round (round IDs
+    restart daily, so the ID alone could match a later round). The initial address comes from the API.
     The preview gate caps the damage of a wrong market at the total round cost.
   - The Binance preview shows the target and simulated balance changes before execution.
   - The Blitz gate rejects any claim that spends funds.

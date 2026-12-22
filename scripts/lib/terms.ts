@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "viem";
-import { stateDir } from "./blitz-lock.ts";
+import { secureStateDir, stateDir } from "./blitz-lock.ts";
 
 export const TERMS_URL = "https://docs.42.space/legal/terms-of-use";
+// Applies however the code is run, including directly without an agent and without `terms accept`.
+export const TERMS_NOTICE = `Using this skill or its code to trade on or interact with 42.space means you accept 42.space's Terms of Use: ${TERMS_URL}`;
 const filename = "terms-accepted.json";
 
 // Same per-user state folder as blitz auto's lock and journal; FORTYTWO_SKILL_DIR overrides it (tests).
@@ -30,7 +32,7 @@ export function termsAccepted(dir = directory()): boolean {
 
 export function acceptTerms(wallet: Address | null = null, dir = directory()) {
   const record = { url: TERMS_URL, acceptedAt: new Date().toISOString(), wallet };
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  secureStateDir(dir);
   const temp = join(dir, `.${filename}.${randomUUID()}`);
   try {
     writeFileSync(temp, JSON.stringify(record) + "\n", { flag: "wx", mode: 0o600 });

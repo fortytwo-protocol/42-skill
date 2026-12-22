@@ -3,13 +3,16 @@
 //
 // baw signs; this script never holds a key. It reads 42 state, quotes trades through
 // Lens V2 and builds the calldata, then prints the exact `baw contract-call` commands
-// to preview and execute. The only command that executes on its own is `blitz`,
-// because a Blitz trading window is 10 seconds and there is no time to ask.
+// to preview and execute. Only `blitz --yes`, `blitz auto --live` and `buy`/`sell --fast --yes` execute
+// without a human, because a Blitz base-price window lasts seconds and there is no time to ask.
+//
+// Using this skill or its code to trade on or interact with 42.space means you accept 42.space's Terms of Use:
+// https://docs.42.space/legal/terms-of-use
 //
 // Usage: bun scripts/baw-42.ts help
 
 import { EXIT_COST_WARN_BPS, exitCostBps, parseRoundTrip, roundTripRequest } from "./lib/exit-cost.ts";
-import { acceptTerms, readTerms, termsAccepted, TERMS_URL } from "./lib/terms.ts";
+import { acceptTerms, readTerms, termsAccepted, TERMS_NOTICE, TERMS_URL } from "./lib/terms.ts";
 import { execFileSync } from "node:child_process";
 import { assessVersion, BawVersionError, INSTALL_BAW, latestInfo, REQUIRED_BAW_VERSION, versionFrom } from "./lib/baw-version.ts";
 import {
@@ -36,7 +39,7 @@ import {
   safeText, safeLines, marketOptions, marketBlock, positionLines, claimCandidates, type Position,
   ROUTER, USDT, addr, approveSellCalldata, approveUsdtCalldata, assertSupportedMarketVersion, claimCalldata,
   cleanPreview, previewClaimPayment, encodeDataGuess, fmt, minimumOut, mintCalldata, multiMintCalldata, parseSlippage,
-  manualPicks, multiSellCalldata, parseSellPicks, validateOutcomes, parseTokenId, sellCalldata, smartEps, validateRpcUrl, type PreviewExpectation,
+  manualPicks, multiSellCalldata, parseSellPicks, validateOutcomes, parseTokenId, resolvedWinner, sellCalldata, smartEps, validateRpcUrl, type PreviewExpectation,
 } from "./lib/baw42-core.ts";
 import { describeIntegrator, loadIntegrator } from "./integrator.ts";
 
@@ -469,7 +472,7 @@ export async function cmdMarket(argv: string[], deps = marketDeps): Promise<void
   const m = await deps.marketOutcomes(market);
   const prices = await deps.getJson(`${API}/markets/tokens?market_address=${market}`);
   const byId = new Map<string, any>((prices.data ?? []).map((t: any) => [String(t.tokenId), t]));
-  console.log(`${safeText(m.question)}\n  status: ${safeText(m.status)}${m.resolvedAnswer ? `, resolved: tokenId ${parseTokenId(m.resolvedAnswer)}` : ""}\n`);
+  console.log(`${safeText(m.question)}\n  status: ${safeText(m.status)}${m.resolvedAnswer ? `, resolved: ${safeText(m.resolvedAnswer, 40)}` : ""}\n`);
   for (const o of m.outcomes) {
     const t = byId.get(o.tokenId);
     console.log(`  tokenId ${String(parseTokenId(o.tokenId)).padEnd(3)} ${safeText(o.name).padEnd(28)} price ${safeText(String(t?.price ?? "?"))}  marketCap ${safeText(String(t?.marketCap ?? "?"))}`);
@@ -711,7 +714,7 @@ async function claimOne(market: Address, deps: typeof marketDeps, knownWallet?: 
   if (m.status !== "finalised" || m.resolvedAnswer === null) {
     throw new Error(`market is "${safeText(m.status)}", not finalised yet; claim after it is`);
   }
-  const winnerId = parseTokenId(m.resolvedAnswer);
+  const winnerId = resolvedWinner(m);
   const winner = safeText(m.outcomes.find(o => String(o.tokenId) === String(winnerId))?.name) || `tokenId ${winnerId}`;
   const holding = await readHolding(deps.holding, market, wallet, winnerId);
   if (holding === null) throw new Error("could not read your holding after 3 tries; try again");
@@ -1038,9 +1041,9 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
   const modes = argv.filter(arg => ["--yes", "--dry-run", "--quote"].includes(arg));
   if (!pickRaw || !usdtStr || modes.length !== 1) {
     throw new Error(
-      "usage: blitz <picks> <usdt> [--round <roundId> [--market <address>]] (--yes | --quote | --dry-run)\n" +
-        "  --yes requires --round from blitz rounds or --quote. It sends the mint (and the claim if a pick wins) without asking,\n" +
-        "  because a Blitz trading window is only 10 seconds.\n" +
+      "usage: blitz <picks> <usdt> [--round <roundId> --market <address>] (--yes | --quote | --dry-run)\n" +
+        "  --yes requires --round and --market, as --quote prints them. It sends the mint (and the claim if a pick wins)\n" +
+        "  without asking, because a Blitz base-price window lasts only seconds.\n" +
         "  --quote prints the quote and the command without waiting. --dry-run waits for the window and previews but never sends.",
     );
   }
@@ -1052,6 +1055,8 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
   const marketIndex = argv.indexOf("--market");
   if (marketIndex >= 0 && (!id || marketIndex !== argv.lastIndexOf("--market")))
     throw new Error("specify --market <address> only once and only with --round");
+  // Round IDs restart daily, so --yes must also pin the market the user was quoted.
+  if (yes && marketIndex < 0) throw new Error("--yes requires --market <address>; run the command exactly as --quote printed it");
   const pinnedMarket = marketIndex < 0 ? undefined : addr(argv[marketIndex + 1], "market");
   const plan = parsePicks(pickRaw, usdtStr, "<usdt>");
   const rounds = await deps.upcomingRounds();
@@ -1073,8 +1078,11 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
   const { outcomes } = await deps.marketOutcomes(market);
   const { legs, cost: amount } = selectLegs(plan, outcomes);
   const allowance = await deps.usdtAllowance(wallet);
-  if (allowance < amount) throw new Error(`Router allowance ${fmt(allowance)} < ${fmt(amount)} USDT. Approve ahead of time: bun scripts/baw-42.ts approve ${fmt(amount)}`);
-  if (await deps.usdtBalance(wallet) < amount) throw new Error(`USDT balance below round cost ${fmt(amount)}`);
+  const short: string[] = [];
+  if (allowance < amount) short.push(`Router allowance ${fmt(allowance)} < ${fmt(amount)} USDT. Approve ahead of time: bun scripts/baw-42.ts approve ${fmt(amount)}`);
+  if (await deps.usdtBalance(wallet) < amount) short.push(`USDT balance below round cost ${fmt(amount)}`);
+  // A quote sends nothing, so it only warns; --yes and --dry-run stop before the round.
+  if (short.length && !quote) throw new Error(short[0]);
   const { data, details, previews } = await quoteLegs(market, wallet, legs, integrator, deps.quoteMint);
   const { baseEnd, entryStart, entryEnd, usable, schedules } =
     await priceClock(deps.priceSchedule, market, legs.map(l => l.token), round);
@@ -1099,6 +1107,7 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
     if (quote) {
       console.log(command);
       console.log(`Run it before trading starts in ${seconds}s (8s cutoff). Nothing was sent.`);
+      for (const problem of short) console.log(`  WARNING: ${problem}. --yes will refuse until this is fixed.`);
       return;
     }
     // No runnable --yes line here: this round's window is used by the dry run itself.
@@ -1199,7 +1208,11 @@ export async function cmdBlitz(argv: string[], deps: typeof marketDeps & { exit?
       console.log(`  Round not finalised after 5 minutes (status: ${safeText(m?.status) || "unknown"}).\n  ${recovery}`);
       return;
     }
-    const winnerId = parseTokenId(m.resolvedAnswer);
+    let winnerId: bigint;
+    try { winnerId = resolvedWinner(m); } catch (error) {
+      console.log(`  ${safeText(String(error), 500)}\n  ${recovery}`);
+      return;
+    }
     const winner = outcomes.find((o) => parseTokenId(o.tokenId) === winnerId)?.name ?? `tokenId ${winnerId}`;
     console.log(`  Winner: ${safeText(winner)}.`);
     for (const l of legs) console.log(`  ${l.token}=${l.name} (${fmt(l.stake)} USDT): ${l.token === winnerId ? "won" : "lost"}`);
@@ -1560,7 +1573,8 @@ export async function runAuto(config: ReturnType<typeof parseAuto>, wallet: Addr
       try {
         const m = await d.outcomes(entry.market, deadline);
         if (m?.status !== "finalised" || m.resolvedAnswer == null) continue;
-        winningToken = parseTokenId(String(m.resolvedAnswer));
+        // An unknown or tied winner keeps the round unsettled (reported at the end), never counted as lost.
+        winningToken = resolvedWinner(m);
       } catch (error) {
         console.error(safeText(String(error), 500));
         continue;
@@ -1743,6 +1757,7 @@ function help(): void {
   }
   const config = current === defaults ? current : `${current}, default ${defaults}`;
   console.log(`42.space x Binance Agentic Wallet helper (signing is done by the baw CLI)
+${TERMS_NOTICE}
 
 Usage:
   bun scripts/baw-42.ts terms [accept]                          show or record acceptance of the Terms of Use
@@ -1765,7 +1780,7 @@ Usage:
                                 --min-bnb sets a positive gas reserve (default 0.001 BNB, raised for current gas prices)
                                 --reconciled clears an unresolved send after checking baw wallet tx-history --json, preserving entered rounds
   bun scripts/baw-42.ts blitz rounds                            next Blitz / Token Race rounds
-  bun scripts/baw-42.ts blitz <picks> <usdt> --round <roundId> [--market <address>] --yes     enter the specified Blitz round, claim if a pick wins (SENDS without asking)
+  bun scripts/baw-42.ts blitz <picks> <usdt> --round <roundId> --market <address> --yes       enter the specified Blitz round, claim if a pick wins (SENDS without asking)
   bun scripts/baw-42.ts blitz <picks> <usdt> [--round <roundId> [--market <address>]] --quote   quote a round at least 60s away or the given round and print the --yes command with --round and --market without waiting or sending
   bun scripts/baw-42.ts blitz <picks> <usdt> [--round <roundId> [--market <address>]] --dry-run wait for the specified or next window and preview, never sends
 
@@ -1789,6 +1804,7 @@ export async function cmdTerms(args: string[], wallet = bawWallet) {
   const record = readTerms();
   console.log(`42.space's Terms of Use: ${TERMS_URL}`);
   console.log(record ? `Accepted at ${record.acceptedAt ?? "unknown time"}` : "Not accepted");
+  console.log(TERMS_NOTICE);
 }
 
 // === MAIN ===
@@ -1807,7 +1823,7 @@ const commands: Record<string, (argv: string[]) => Promise<void>> = {
   blitz: cmdBlitz,
 };
 
-const TERMS_REFUSAL = `Before the first trade, the user must agree to 42.space's Terms of Use: ${TERMS_URL} . Ask them; only after they agree, run: bun scripts/baw-42.ts terms accept`;
+const TERMS_REFUSAL = `Before the first trade, the user must agree to 42.space's Terms of Use: ${TERMS_URL} . Ask them to agree and to confirm they meet its eligibility requirements (age and location); only after they say yes to both, run: bun scripts/baw-42.ts terms accept`;
 
 export async function dispatch(cmd: string, args: string[], run: (args: string[]) => Promise<void>, accepted = termsAccepted) {
   const trade = ["buy", "sell", "claim", "approve"].includes(cmd)
