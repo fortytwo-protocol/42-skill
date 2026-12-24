@@ -357,6 +357,20 @@ buying has closed or the price has moved past its 10% floor, costing only gas. T
 starts if more than 8 seconds are left before that round opens; if setup runs late and the base price ends
 first, nothing is sent.
 
+**First, set your auto-send limits yourself** (once, in your own terminal, not through an agent). Every
+command that sends without showing you a preview (`blitz --yes`, `blitz auto --live`, `buy|sell --fast --yes`)
+refuses until you do. Turning auto-send on or raising a limit asks you to type `yes`:
+
+```bash
+bun scripts/baw-42.ts limits set --per-trade 1 --daily-spend 10 --daily-loss 5
+bun scripts/baw-42.ts limits on                           # type yes
+bun scripts/baw-42.ts limits                              # show limits and today's auto-sent spending
+bun scripts/baw-42.ts limits off                          # stop all auto-sends at once (never asks)
+```
+
+`--per-trade` caps one round's total cost (or one buy), `--daily-spend` what can be auto-sent per UTC day, and
+`--daily-loss` how far down you can be per UTC day (open positions count as lost until claimed).
+
 ```bash
 bun scripts/baw-42.ts blitz rounds                        # upcoming rounds
 
@@ -392,8 +406,9 @@ the quote printed to keep that draw.
 
 Things we learned:
 
-- Preview plus execute took about 3–5 seconds in our tests; mints landed 3–8 seconds after trading opened. A short
-  base-price window can be missed. Then nothing is sent; a mint that lands late reverts if buying has closed or the price has moved past its 10% floor (gas only).
+- The skill previews once, as soon as BSC has a block after trading opens. In our tests on 24 Dec 2026 mints were
+  broadcast 1.8–2.3 seconds after trading opened, all at the base price. On a slow connection a short base-price
+  window can still be missed. Then nothing is sent; a mint that lands late reverts if buying has closed or the price has moved past its 10% floor (gas only).
 - One Router multicall mints all picks atomically. Each swap has its own 10% floor. If one fails,
   the entire mint reverts. Only newly received winning tokens are claimed. Round net excludes gas.
 - Rounds settle about 12–16 seconds after the race ends.
@@ -407,14 +422,19 @@ Things we learned:
 bun scripts/baw-42.ts blitz auto --pick random --stake 1 --budget 5 --max-rounds 10 --max-losses 3
 
 # 2. Approve USDT for the Router, then preview -> execute -> wait (Step 8.3). Every round uses allowance, even
-#    winning ones, so a full session needs max rounds × maximum round cost (here 10). Approving less is safe: the session stops
+#    winning ones. Approve at most max rounds × round cost (here 10): a live session refuses a larger allowance, so
+#    the allowance is also the on-chain cap on what it can spend. Approving less is safe: the session stops
 #    when the allowance runs out.
 bun scripts/baw-42.ts approve 10
 
 # 3. Live: --confirm-budget must repeat the budget, confirming that's the amount you can lose
 bun scripts/baw-42.ts blitz auto --pick random --stake 1 --budget 5 --max-rounds 10 --max-losses 3 \
   --live --confirm-budget 5
+
+# optional stops: --take-profit 2 (once settled winnings minus settled stakes reach 2 USDT), --max-minutes 30
 ```
+
+It also needs your auto-send limits (above): a round that would cross one stops the session.
 
 - **Loss budget**: it enters a round only if settled costs minus credited claims, plus pending costs and the next round cost fit in the budget.
 - A round counts as a loss if its expected payout is unreadable or below total cost. A 2 USDT payout

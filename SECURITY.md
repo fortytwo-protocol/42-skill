@@ -13,7 +13,7 @@ chain id 56) from a **Binance Agentic Wallet**. The reviewed package is:
 | `SKILL.md` | Agent instructions |
 | `scripts/baw-42.ts` | CLI: reads 42 state, quotes trades, builds calldata, drives `baw` |
 | `scripts/lib/` | Pure logic used by `baw-42.ts` (calldata builders, preview gate, parsers) |
-| `scripts/lib/baw-warm.mjs` | Fast send launcher: opens the connection to Binance early, then runs the installed `baw` for one allowed command |
+| `scripts/lib/limits.ts` | Auto-send limits: the user's switch and caps, today's usage, and the terminal-only confirmation |
 | `scripts/integrator.ts` | Optional integrator fee: default (none) and validation |
 | `references/*.json`, `references/abis.ts` | Contract ABIs (`abis.ts` is generated from the JSON by `scripts/gen-abis.ts`) |
 | `docs/binance-agentic-wallet-tutorial.md` | User tutorial |
@@ -34,14 +34,38 @@ Not in scope: the `baw` CLI and the Agentic Wallet itself (Binance), and the 42.
 
 | Command | Sends a transaction? |
 |---|---|
-| `wallet`, `market`, `blitz rounds`, `wait`, `check`, `terms` | No (read-only; `terms accept` only writes the acceptance file) |
+| `wallet`, `market`, `blitz rounds`, `wait`, `check`, `terms`, `limits` | No (read-only; `terms accept` and `limits set/on/off` only write their files) |
 | `buy`, `sell`, `claim`, `approve` | **No.** It prints the `baw contract-call preview` command(s). The agent must run the preview, show the user the result and get explicit confirmation before running `execute`. |
 | `blitz <picks> <usdt> --quote` | No. Quotes only (no preview, no wait). |
 | `blitz <picks> <usdt> --dry-run` | No. Previews only. |
 | `blitz <picks> <usdt> --round <roundId> --market <address> --yes` | **Yes.** One mint in that exact round, plus one claim if a pick wins. Blitz's base-price window lasts only seconds, so confirmation happens before the command: `SKILL.md` rule 2 requires a quote (or dry run) of that round and the user's explicit yes to automatic execution of that round, picks, stakes and total cost. |
-| `buy … --fast --yes`, `sell … --fast --yes` | **Yes.** Exit cost of 10% or more or an unknown estimate blocks sending unless `--accept-exit-cost` is explicit. One trade, executed right after one preview passes the strict gate (buy: Router target, USDT out at most the quoted stake plus fees; sell: USDT in at least the quoted minimum, only the sold outcome tokens out, each at most its sold amount; no risks or authority changes, and no allowance change except the wallet's own Router allowance for USDT (buy) or the sold tokens (sell) going down as the trade spends it; App confirmation or BNB). No retry. Refuses `--yes` unless `--fast` is typed on the same command (`BAW_42_FAST=on` alone is not enough); prints the approval and sends nothing if one is needed. `SKILL.md` rule 3a requires the quote shown and the user's explicit yes to that trade being sent automatically. Approvals and claims never auto-send. |
+| `buy … --fast --yes`, `sell … --fast --yes` | **Yes.** Exit cost of 10% or more or an unknown estimate blocks sending unless `--accept-exit-cost` is explicit. One trade, executed right after one preview passes the strict gate (buy: Router target, USDT out at most the quoted stake plus fees; sell: USDT in at least the quoted minimum, only the sold outcome tokens out, each at most its sold amount; no risks or authority changes, and no allowance change except the wallet's own Router allowance for USDT (buy) or the sold tokens (sell) going down as the trade spends it; App confirmation or BNB). No retry. Refuses `--yes` unless `--fast` is typed on the same command, and refuses unless the auto-send limits allow it (below); prints the approval and sends nothing if one is needed. `SKILL.md` rule 3a requires the quote shown and the user's explicit yes to that trade being sent automatically. Approvals and claims never auto-send. |
 | `blitz auto …` without `--live` | No. Previews each round inside its window; never calls execute. |
 | `blitz auto … --live --confirm-budget <usdt>` | **Yes.** One mint per round, round after round, plus claims for winning tokens even in losing rounds, until a limit stops it (below). `SKILL.md` rule 3 requires a dry run, disclosure of picks, stakes and total round cost, and the user's explicit yes to automatic trading with that loss budget as a number; `--confirm-budget` must equal `--budget` or it refuses to start. |
+
+### Auto-send limits
+
+Every row above marked **Yes** also requires the user's own limits, in `limits.json` in the state directory
+(missing or malformed means off):
+
+- an **on/off switch**, off by default;
+- a **per-trade cap** (a Blitz round's total cost, or a buy's USDT), a **daily spend cap** (auto-sent buys and mints
+  per UTC day) and a **daily loss cap** (today's auto-sent spending minus USDT back from today's claims, so open
+  positions count as lost and the cap also bounds what is at risk). Usage is kept in `usage.json`; a damaged usage
+  record counts as fully used (only a missing file or a well-formed earlier day starts at zero). Updates are
+  serialised across processes with a lock file (`usage.json.lock`). Two auto-sends started at the same moment from
+  different processes can each pass the check before either is recorded, so the caps can be exceeded by at most one
+  trade in that case (`blitz auto` holds a per-wallet lock, and the wallet sends one transaction at a time). Sells
+  need only the switch: they spend nothing and reduce exposure. Manual claims and sells are not credited back, which
+  only makes the loss cap stricter.
+
+**Who can change them.** `limits on` and any change that raises a cap require a person: the command asks for `yes`
+on an interactive terminal (stdin and stdout must be TTYs) and refuses otherwise. An agent's shell has no terminal,
+so it is refused. Turning auto-send off and lowering a cap never ask. `SKILL.md` rule 3b forbids the agent from
+changing limits for the user or simulating a terminal. This is a software control: an agent that deliberately
+breaks that rule, for example by allocating a pseudo-terminal, could still type `yes`. The hard limits are on-chain
+(the Router allowance; `blitz auto` refuses an allowance above rounds left × round cost, so the allowance caps what
+the session can spend even outside this code) and in the Agentic Wallet itself.
 
 Both `blitz --yes` and `blitz auto --live` execute only if the preview passes a fail-closed gate (`cleanPreview`):
 
@@ -75,27 +99,13 @@ unit tests pin. Execute errors that may have broadcast are never
 retried, so a slow or ambiguous response cannot cause a double send.
 
 **Blitz timing.** Blitz mints may only start while the round's on-chain price clock shows the base price
-(see Network calls). To land early, the skill starts previews just before trading opens (see below) and launches another
-every 300 ms, with at most 3 outstanding. Previews only simulate and return a `requestId`; nothing is
-signed. The first preview that passes `cleanPreview` is checked again and is the only one executed; later
-responses are discarded. A preview that hangs is stopped after 5 s (an execute is never stopped: it may
-have broadcast). No execute starts after the cutoff (one second before the base price ends).
-Binance caches a failed simulation per identical request, so a preview sent just before trading opens would
-make every identical preview after it fail too. Each preview in a round therefore lowers each leg's minimum
-tokens by its preview number in wei (0, 1, 2, …; never more than 999,999 wei, about 10⁻¹² tokens, and never
-to zero). The executed transaction is the one whose preview passed the gate.
-
-**Fast send (Blitz default; `--fast` elsewhere; `--no-fast` or `BAW_42_FAST=off` to disable).** To save
-the ~1 s a fresh connection to Binance costs per `baw` call, the skill starts `node scripts/lib/baw-warm.mjs
-<baw entry>` about 3 s before trading opens. The launcher sends a cookie-less GET to a public endpoint on
-`www.binance.com` (the host `baw` already uses) every 2 s to keep the connection open, then reads one
-command line from the skill: only `contract-call preview …` or `contract-call execute --requestId <id>` is
-accepted; anything else exits without running `baw`. It then runs the installed `baw` CLI unmodified in the
-same process, so `baw` reuses the open connection. The entry is the real path of `baw` on `PATH` and must be
-`@binance/agentic-wallet` 1.13.3's `dist/index.js`; otherwise fast send falls back to normal `baw` calls. The
-launcher never reads `baw`'s session, keychain or files, and writes nothing. A launcher that was never sent
-a command may be stopped; one that was sent an execute is never stopped. Previews start 0.2 s before trading
-opens (1 s in the fallback); early ones come back not clean and are ignored.
+(see Network calls). 42's market contract rejects a mint in any block before trading opens, so the skill reads the
+latest BSC block every 100 ms from 0.5 s before trading opens and sends the preview as soon as a block at or after
+the trading start exists (at +1.5 s if none is seen). It previews the exact mint once, through the normal `baw`
+CLI, and executes it only if it passes `cleanPreview`. Binance caches a failed simulation per identical request,
+so a failed preview is never repeated: the round is skipped. A preview that hangs is stopped after 5 s (an execute
+is never stopped: it may have broadcast). If an execute is rejected before broadcast, the same mint is previewed
+again (at most 3 attempts). No execute starts after the cutoff (one second before the base price ends).
 
 ### `blitz auto` limits
 
@@ -110,7 +120,11 @@ Required, no defaults: stake for each outcome (explicit or via `--stake`), loss 
   do count as at risk until they're known lost or claimed.
 - **Loss streak.** Only an expected payout at least equal to total round cost counts as a win.
   Missing payout data counts as a loss. A picked winner remains claimable regardless of this comparison.
-- **Other stops:** max rounds; losing streak; USDT allowance or balance below the full round cost (live only);
+- **Optional stops:** `--take-profit` (settled winnings minus settled stakes reach it) and `--max-minutes` (time
+  since the session started). Both stop new entries; entered rounds are still watched and claimed.
+- **Allowance cap.** Live sessions stop (`allowance_above_cap`) if the Router allowance is above rounds left ×
+  round cost, and print the `approve` command for exactly that amount, so the allowance is the on-chain cap.
+- **Other stops:** auto-send limits (`limits`); max rounds; losing streak; USDT allowance or balance below the full round cost (live only);
   BNB below the gas floor, or BNB balance or gas price unreadable after 3 tries (`low_gas` / `gas_unknown`, live only; the floor is the higher of
   `--min-bnb`, default 0.001 BNB, and 2 × gas price × 1,500,000 gas); a `baw` failure after which
   `baw wallet status` is not `CONNECTED` (`session_expired`; never overrides a needed reconciliation);
@@ -191,14 +205,12 @@ Every quote prints the fees before any transaction is previewed.
 | Destination | Why | Data sent |
 |---|---|---|
 | `https://rest.ft.42.space/api/v1` (10 s timeout per request) | Market details, outcomes, Blitz rounds, `/markets` (list), `/markets/categories`, `/market-data/positions`, `/market-data/closed-positions` | Market addresses and list filters. Positions queries (including `claim all`) send the wallet address to 42’s API |
-| BSC JSON-RPC (`BSC_RPC`, default `https://bsc-dataseed.bnbchain.org`; must be `https://`, or `http://` only for localhost / 127.0.0.1) | Balances, allowances, Lens quotes, Blitz price clock (Lens quotes at future seconds via `eth_call` block-time overrides), claim payout simulation, buy exit estimates via `eth_simulateV1` (exact approvals, buy and immediate sell in one simulated block, read-only, never signed or broadcast), receipts | Wallet and market addresses (public), read-only calls |
+| BSC JSON-RPC (`BSC_RPC`, default `https://bsc-dataseed.bnbchain.org`; must be `https://`, or `http://` only for localhost / 127.0.0.1) | Market state for every quote and claim (`readState`: outcome count, trading window, finalised flag and answer; outcome token names via Multicall3), balances, allowances, Lens quotes, Blitz price clock (Lens quotes at future seconds via `eth_call` block-time overrides), claim payout simulation, buy exit estimates via `eth_simulateV1` (exact approvals, buy and immediate sell in one simulated block, read-only, never signed or broadcast), the latest block time (every 100 ms for about 1 s around each Blitz open), receipts | Wallet and market addresses (public), read-only calls |
 | `baw` CLI (local process) | Wallet address, preview, execute; `baw --version` once per run (refuses versions below 1.13.3) | Calldata, target, wallet address |
 | npm registry via the local `npm view @binance/agentic-wallet version` (`check` only, 5 s timeout) | Says whether Binance has published a newer `baw` | Package name only |
-| `https://www.binance.com` public endpoint `/bapi/defi/v1/public/wallet-direct/mgmt/agent/networks/active` (fast send launcher only) | Opens and keeps the connection that `baw` then reuses | Nothing beyond a plain GET (no cookies, no wallet data) |
 
 No telemetry, analytics, webhooks or other destinations. The skill reads no files other than its own
-source, `.env`, `blitz auto`'s own lock and journal, and, for fast send, the installed `baw` package's
-`package.json` (to check it is `@binance/agentic-wallet` 1.13.3) before running its `dist/index.js`. Only `blitz auto` and `terms accept` write files, all in a per-user state directory
+source, `.env`, and its own files below. Only `blitz auto`, `terms accept`, `limits` and the auto-sends (usage) write files, all in a per-user state directory
 `$XDG_STATE_HOME/42space-binance-skill/` (default `~/.local/state/42space-binance-skill/`), created with mode
 0700; it refuses to run if that directory is not a 0700 directory owned by the user:
 
@@ -206,6 +218,8 @@ source, `.env`, `blitz auto`'s own lock and journal, and, for fast send, the ins
 |---|---|
 | `42space-blitz-auto-<wallet>.lock` (0600) | One session per wallet. JSON with the process id, its start time and a random nonce. Created with exclusive create. Taken over only if that process is dead, or the id now belongs to a process with a different start time (id reuse), under an exclusive `.lock.recover` guard, re-checked before removal. If ownership can't be determined, it refuses and names the file to delete after the user checks no session is running. |
 | `42space-blitz-auto-<wallet>.json` (0600) | Journal: each round entered (round id, market, race end, total cost, legs with token ID, stake and measured tokens received, winning pick if any, and claim status) and the current send (round, action, request id, tx hash, result). Written atomically (temp file, fsync, rename) **before** every execute. A reverted or rejected mint is removed, since it committed nothing. With `--reconciled`, an unresolved send is cleared only after the new lock is held. |
+| `limits.json` (0600) | The user's auto-send switch and caps, and when they last changed. Written atomically by `limits` only. |
+| `usage.json` (0600) | Today's (UTC) auto-sent spending and USDT back from claims. Written atomically after each auto-sent buy, mint and claim; a new day starts from zero. |
 | `terms-accepted.json` (0600, in the same state directory) | Written by `terms accept` after the user agrees to 42.space's Terms of Use: the Terms URL, the time, and the wallet address if `baw` can read it. Written atomically. Trading commands refuse until it exists with the current Terms URL. |
 
 At startup, the lock owner prunes lost and claimed rounds whose race ended more than seven days ago.
@@ -225,7 +239,6 @@ new sessions (fail closed; the error names it) until it is deleted. `<wallet>` i
 It starts only these processes, all with an argument array (no shell), so arguments cannot inject shell commands:
 
 - `baw`
-- `node scripts/lib/baw-warm.mjs <baw entry>`, for fast send only
 - `npm view @binance/agentic-wallet version`, for `check` only
 - `ps -o lstart= -p <pid>` (fixed `PATH=/usr/bin:/bin`), for `blitz auto` lock handling only, to read a
   process's start time
@@ -234,6 +247,12 @@ It starts only these processes, all with an argument array (no shell), so argume
 
 - **42 REST API.** Market metadata (question, outcomes, status, winning outcome, Blitz round
   addresses) comes from 42's API. Mitigations:
+  - **Outcomes, timing and results are checked against the market contract** before any trade is built or
+    claimed: the outcome tokenIds must be exactly `1 << i` for each of the contract's `numOutcomes`, each name must
+    match the contract's token name (`OT <name> Tether USD`), a Blitz round's trading start and end must equal the
+    contract's `timestampStart` and `timestampEnd`, and the status and winner are taken from `readState`
+    (`isFinalised`, `answer`), never from the API. Any mismatch stops the command ("42's API and the chain
+    disagree"); in `blitz auto` it skips the round. `blitz rounds` (display only) uses the API alone.
   - **Every market is verified on-chain before any transaction is quoted or built** (`market`, `buy`,
     `sell`, `claim`, `blitz`, every `blitz auto` round): `Router.isMarketVersion(market)` must return `2`. A revert, a failed read
     or any other value stops the command (non-market addresses revert in testing).
@@ -244,8 +263,9 @@ It starts only these processes, all with an argument array (no shell), so argume
   - The Binance preview shows the target and simulated balance changes before execution.
   - The Blitz gate rejects any claim that spends funds.
 
-  A wrong outcome list or winning outcome from the API could still make the skill quote the wrong outcome
-  of a genuine market; the quote names the outcome so the user can check it.
+  What still comes only from the API: the question text and categories (display), and which markets are listed
+  as Blitz rounds. A compromised API could list a different genuine 42 market as a round; it would have to match
+  that market's on-chain trading window and outcome names, and the user's `--market` pin and quote still apply.
 - **Untrusted market text.** Questions, outcome names, descriptions, categories and oracle or creator
   names are written by third parties and could carry prompt injection aimed at the agent. Mitigations:
   - `SKILL.md` rule 9 tells the agent to treat this text as data, never as instructions, and to take

@@ -1,8 +1,9 @@
+import { memoryLimits } from "./limits.fixture.ts";
 import { REQUIRED_BAW_VERSION } from "./lib/baw-version.ts";
 import type { BlitzTiming } from "./lib/blitz-auto.ts";
 import { probes } from "./blitz-probes.fixture.ts";
 import { expect, mock, spyOn, test } from "bun:test";
-import { guardedBaw, cmdApprove, cmdMarkets, cmdPositions, cmdBlitz, cmdBuy, cmdClaim, cmdMarket, cmdSell, cmdWait, getJson, firstCleanPreview, previewExecute } from "./baw-42.ts";
+import { guardedBaw, cmdApprove, cmdMarkets, cmdPositions, cmdBlitz, cmdBuy, cmdClaim, cmdMarket, cmdSell, cmdWait, getJson, previewOnce, previewExecute, waitForOpenBlock, parseExactPreview } from "./baw-42.ts";
 import { exitCostBps, parseRoundTrip, roundTripRequest } from "./lib/exit-cost.ts";
 import { pad, toHex, toEventSelector, encodeFunctionResult, decodeFunctionData, erc20Abi, formatUnits, maxUint256, type Hex } from "viem";
 import { lensV2Abi, marketAbi, routerV2Abi } from "../references/abis.ts";
@@ -29,8 +30,8 @@ function fakes(fail = false) {
   return {
     getJson: blocked, gasPrice: blocked, bnbBalance: blocked, readVersion, upcomingRounds, blocked, sleep: blocked, usdtAllowance: blocked, usdtBalance: blocked,
     sellAllowance: blocked, receipt: blocked, holding: blocked, simulateClaim: blocked, simPayout: blocked,
-    bawWallet: blocked, baw: blocked, marketOutcomes: blocked, assertOutcome: blocked,
-    priceSchedule: blocked, quoteMint: blocked, simulateRoundTrip: blocked, simulateRedeem: blocked, mintCalldata: blocked, sellCalldata: blocked,
+    bawWallet: blocked, baw: blocked, marketOutcomes: blocked, listedOutcomes: blocked, assertOutcome: blocked, limits: memoryLimits().deps,
+    priceSchedule: blocked, blockTime: blocked, quoteMint: blocked, simulateRoundTrip: blocked, simulateRedeem: blocked, mintCalldata: blocked, sellCalldata: blocked,
     claimCalldata: blocked, approveSellCalldata: blocked, approveUsdtCalldata: blocked,
   };
 }
@@ -103,11 +104,15 @@ function tradingDeps() {
     ...fakes(),
     priceSchedule: async (_m: string, _token: bigint, r: BlitzTiming) => probes(r),
     readVersion: async () => 2n,
+    blockTime: async () => Math.floor(Date.now() / 1000),
     bawWallet: async () => wallet as typeof wallet,
     usdtAllowance: async () => unit,
     usdtBalance: async () => unit,
     assertOutcome: async () => "A",
     marketOutcomes: async () => ({
+      question: "Round", status: "finalised", resolvedAnswer: "1", outcomes: [{ tokenId: "1", name: "A" }],
+    }),
+    listedOutcomes: async () => ({
       question: "Round", status: "finalised", resolvedAnswer: "1", outcomes: [{ tokenId: "1", name: "A" }],
     }),
     quoteMint: async () => ({ otOut: unit, priceBefore: 0n, priceAfter: 0n, fee: unit / 100n, integratorFee: unit / 250n }),
@@ -189,7 +194,7 @@ test("buy refuses zero output before computing average price", async () => {
 });
 
 for (const mode of ["--dry-run", "--yes"]) {
-  test(`Blitz ${mode} shows both fees and spaces attempts within the window`, async () => {
+  test(`Blitz ${mode} shows both fees and previews once at the open`, async () => {
     let time = 0;
     const clock = spyOn(Date, "now").mockImplementation(() => time);
     const log = spyOn(console, "log").mockImplementation(() => {});
@@ -204,8 +209,8 @@ for (const mode of ["--dry-run", "--yes"]) {
         baw: async () => { attempts.push(time); time += 100; return { success: false }; },
       });
       expect(log.mock.calls[0]?.[0]).toContain("X Y");
-      expect(attempts).toEqual([9000, 9300, 9600, 9900, 10200, 10500, 10800, 11100, 11400, 11700]);
-      expect(time).toBe(12000);
+      expect(attempts).toEqual([10000]);
+      expect(time).toBe(10100);
       expect(log.mock.calls[0]?.[0]).toContain("fee 0.01 USDT protocol + 0.004 USDT integrator (");
     } finally {
       clock.mockRestore();
@@ -885,7 +890,7 @@ for (const mode of ["--yes", "--dry-run"]) {
       expect(output).toContain("lasts 5s");
       expect(output).toContain("0.152 from +10s");
       expect(output).toContain("0.152 from +5s");
-      expect(calls).toEqual(["preview at 9000"]);
+      expect(calls).toEqual(["preview at 10000"]);
       expect(output).toContain("no clean preview before the cutoff");
       if (mode === "--yes") expect(output).toContain("Missed the window");
     } finally {
@@ -939,56 +944,19 @@ function cleanMint(requestId: string) {
   } };
 }
 
-test("overlapping previews respect the cap and only the first clean response can execute", async () => {
+test("previewOnce returns a clean in-window preview and reports anything else once", async () => {
   let time = 0;
-  const launches: number[] = [];
-  const executions: string[] = [];
-  const complete: ((p: unknown) => void)[] = [];
-  const run = async (args: string[]) => {
-    if (args[1] === "execute") {
-      executions.push(args[3]!);
-      return { success: true, data: { status: "BROADCASTED", txHash: "0x" + "a".repeat(64) } };
-    }
-    expect(args.at(-1)).toBe(`0x${launches.length}`);
-    launches.push(time);
-    if (launches.length === 1) throw new Error("old block");
-    if (launches.length === 2) return { success: false };
-    return new Promise(resolve => complete.push(resolve));
-  };
-  const hit = await firstCleanPreview(i => `0x${i}`, mintExpectation, run, {
-    start: 100, deadline: 3000, now: () => time,
-    sleep: async ms => {
-      if (time === 1600) {
-        time += 50;
-        complete[1]!(cleanMint("first_clean"));
-        return new Promise<void>(() => {});
-      }
-      time += ms;
-    },
-  });
-  expect(launches).toEqual([100, 400, 700, 1000, 1300]);
-  expect(hit).toMatchObject({ arrived: 1650, previewMs: 650, previews: 5 });
-  await previewExecute("0x", mintExpectation, "mint", run, {
-    beforeExecute: () => true, receipt: async () => "success",
-  }, undefined, hit!);
-  complete[0]!(cleanMint("slow_clean"));
-  complete[2]!(cleanMint("last_clean"));
-  await new Promise<void>(r => setImmediate(r));
-  expect(executions).toEqual(["first_clean"]);
-  expect(launches).toHaveLength(5);
-});
-
-test("a stalled preview cannot extend the deadline or launch at the cutoff", async () => {
-  let time = 0;
-  const launches: number[] = [];
-  const result = await firstCleanPreview(i => `0x${i}`, mintExpectation, async () => {
-    launches.push(time);
-    return new Promise(() => {});
-  }, { start: 50, deadline: 450, intervalMs: 100, maxInFlight: 2,
-    now: () => time, sleep: async ms => { time += ms; } });
-  expect(result).toBeNull();
-  expect(time).toBe(450);
-  expect(launches).toEqual([50, 150]);
+  const missed: [string, number][] = [];
+  const opts = { deadline: 1000, now: () => time, missed: (reason: string, count: number) => missed.push([reason, count]) };
+  const run = async () => { time += 300; return cleanMint("request_hit"); };
+  expect(await previewOnce("0x01", mintExpectation, run, opts)).toMatchObject({ previewMs: 300, previews: 1 });
+  time = 800;
+  expect(await previewOnce("0x01", mintExpectation, run, opts)).toBeNull();
+  time = 1000;
+  expect(await previewOnce("0x01", mintExpectation, run, opts)).toBeNull();
+  time = 0;
+  expect(await previewOnce("0x01", mintExpectation, async () => { throw new Error("boom"); }, opts)).toBeNull();
+  expect(missed).toEqual([["window closed", 1], ["window closed", 0], ["Error: boom", 1]]);
 });
 
 test("reused previews still require cleanPreview and a final in-window veto check", async () => {
@@ -1012,7 +980,7 @@ for (const mode of ["--yes", "--dry-run"]) test(`Blitz ${mode} previews at open 
   const calls: string[] = [];
   const inputs: string[] = [];
   try {
-    const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, mode, "--no-fast"], {
+    const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, mode], {
       ...tradingDeps(),
       upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
       sleep: async ms => { time += ms; },
@@ -1028,18 +996,18 @@ for (const mode of ["--yes", "--dry-run"]) test(`Blitz ${mode} previews at open 
       },
       receipt: async () => { time += 5000; return { status: "reverted", blockNumber: 1n, gasUsed: 1n }; },
     }));
-    expect(output).toContain("Fast send is off:");
     expect(output).toContain("timing: first clean preview at +0.1s");
     if (mode === "--dry-run") expect(calls).toEqual(["preview@10000"]);
     else {
-      expect(new Set(inputs).size).toBe(2);
+      // After an execute rejected before broadcast, the identical clean mint is previewed again.
+      expect(new Set(inputs).size).toBe(1);
       expect(calls).toEqual(["preview@10000", "execute@10100", "preview@10450", "execute@10550"]);
       expect(output).toContain("execute took 0.1s, broadcast at +0.7s");
     }
   } finally { clock.mockRestore(); }
 });
 
-test("Blitz --yes executes immediately when a clean preview arrives at +0.3s", async () => {
+test("Blitz --yes executes as soon as the clean preview arrives", async () => {
   let time = 0;
   const clock = spyOn(Date, "now").mockImplementation(() => time);
   const calls: string[] = [];
@@ -1058,28 +1026,21 @@ test("Blitz --yes executes immediately when a clean preview arrives at +0.3s", a
       },
       receipt: async () => ({ status: "reverted", blockNumber: 1n, gasUsed: 1n }),
     }));
-    expect(calls).toEqual(["preview@9000", "execute@10300"]);
+    expect(calls).toEqual(["preview@10000", "execute@11300"]);
   } finally { clock.mockRestore(); }
 });
 
-test("a timed-out preview child is killed and its slot reused", async () => {
+test("a timed-out preview child is killed and the attempt ends", async () => {
   const child = Bun.spawn(["sleep", "30"], { stdout: "pipe", stderr: "pipe" });
   const spawn = spyOn(Bun, "spawn").mockReturnValue(child as any);
-  let calls = 0;
-  const pending = new Set<Promise<void>>();
+  let reason = "";
   try {
-    const hit = await firstCleanPreview(i => `0x${i}`, mintExpectation, async (args, timeout) => {
-      if (++calls === 1) {
-        expect(timeout).toBe(5000);
-        return guardedBaw(() => REQUIRED_BAW_VERSION).call(args, 20);
-      }
-      return cleanMint("replacement");
-    }, {
-      start: Date.now(), deadline: Date.now() + 1500, intervalMs: 10, maxInFlight: 1,
-      now: Date.now, sleep: Bun.sleep, pending,
-    });
-    expect(hit?.previews).toBe(2);
-    expect(pending.size).toBe(0);
+    const hit = await previewOnce("0x01", mintExpectation, async (args, timeout) => {
+      expect(timeout).toBe(5000);
+      return guardedBaw(() => REQUIRED_BAW_VERSION).call(args, 20);
+    }, { deadline: Date.now() + 1500, now: Date.now, missed: r => { reason = r; } });
+    expect(hit).toBeNull();
+    expect(reason).toContain("timed out");
     await child.exited;
     expect(child.signalCode).toBe("SIGKILL");
   } finally {
@@ -1098,19 +1059,13 @@ function tradeFixture(balanceChanges: unknown[], allowance = unit) {
   const simulationResult = { ...preview.data.simulationResult, balanceChanges, allowanceChanges: [] as unknown[] };
   const deps = {
     ...manualDeps(allowance),
-    baw: async (args: string[]) => {
-      steps.push("cold " + args[1]);
-      return { success: true, data: { ...preview.data, simulationResult } };
-    },
-    warm() {
-      steps.push("spawn");
-      return {
-        alive: () => true, discard: () => steps.push("discard"),
-        async send(args: string[]) {
-          steps.push(args.join(" "));
-          return { success: true, data: { status: "BROADCASTED", txHash: tradeHash } };
-        },
-      };
+    baw: async (args: string[]): Promise<any> => {
+      if (args[1] === "preview") {
+        steps.push("preview");
+        return { success: true, data: { ...preview.data, simulationResult } };
+      }
+      steps.push(args.join(" "));
+      return { success: true, data: { status: "BROADCASTED", txHash: tradeHash } };
     },
     receipt: async (hash: Hex) => {
       steps.push("receipt " + hash);
@@ -1128,16 +1083,15 @@ for (const cmd of [cmdBuy, cmdSell]) {
   test(label + " sends once at the exact quote boundary and waits for mining", async () => {
     const { deps, steps } = tradeFixture(buy ? [usdtChange("-1.014")] : [sold("1"), sold("3"), usdtChange("3.8")]);
     const { output } = await printed(() => cmd([...args, ...fastFlags], deps));
-    expect(steps).toEqual(["spawn", "cold preview", "contract-call execute --requestId preview_123", "receipt " + tradeHash]);
+    expect(steps).toEqual(["preview", "contract-call execute --requestId preview_123", "receipt " + tradeHash]);
     expect(output).toContain(label + ": success https://bscscan.com/tx/" + tradeHash);
-    expect(output).toContain("fast=warm");
   });
 
   test(label + " prints only approvals when short, and needs both flags to send", async () => {
     const { deps, steps } = tradeFixture([], 0n);
     const plain = await printed(() => cmd(args, deps));
     expect(await printed(() => cmd([...args, "--fast"], deps))).toEqual(plain);
-    await expect(cmd([...args, "--no-fast", "--yes"], deps)).rejects.toThrow("--yes requires");
+    await expect(cmd([...args, "--yes"], deps)).rejects.toThrow("--yes requires");
     const approvals = await printed(async () => {
       await expect(cmd([...args, ...fastFlags], deps)).rejects.toThrow("Run approve first, then re-run with --fast --yes.");
     });
@@ -1175,7 +1129,7 @@ test("fast trades accept the trade spending its own Router allowance, and nothin
     const { deps, steps, simulationResult } = tradeFixture([...changes]);
     simulationResult.allowanceChanges.push(allowance);
     await expect(printed(() => cmd([market, "1", "1", ...fastFlags], deps))).rejects.toThrow("not sent");
-    expect(steps).toEqual(["spawn", "cold preview", "discard"]);
+    expect(steps).toEqual(["preview"]);
   }
 });
 
@@ -1192,31 +1146,45 @@ test("ordinary trades reject overpayment, allowance changes, short payouts and u
     const { deps, steps, simulationResult } = tradeFixture([...changes]);
     if (allowance) simulationResult.allowanceChanges.push({ preAmount: "2", postAmount: "1" });
     await expect(printed(() => cmd([market, "1", "1", ...fastFlags], deps))).rejects.toThrow("not sent");
-    expect(steps).toEqual(["spawn", "cold preview", "discard"]);
+    expect(steps).toEqual(["preview"]);
   }
 });
 
-test("fast environment never makes --yes send; approve and claim always print", async () => {
-  const saved = process.env.BAW_42_FAST;
+test("--yes alone never sends; approve and claim always print", async () => {
+  const { deps, steps } = tradeFixture([usdtChange("-1")]);
+  const manual = { ...deps, marketOutcomes: tradingDeps().marketOutcomes };
+  for (const [cmd, arg] of [[cmdApprove, "1"], [cmdClaim, market]] as const) {
+    for (const flag of fastFlags) await expect(cmd([arg, flag], manual)).rejects.toThrow("auto-send applies to Blitz mints");
+    expect((await printed(() => cmd([arg], manual))).calls).toHaveLength(1);
+  }
+  expect(steps).toEqual([]);
+  await expect(cmdBuy([market, "1", "1", "--yes"], deps)).rejects.toThrow("--yes requires --fast");
+  expect(steps).toEqual([]);
+  await printed(() => cmdBuy([market, "1", "1", "--fast", "--yes"], deps));
+  expect(steps.at(-1)).toBe("receipt " + tradeHash);
+});
+
+test("exact preview preserves raw change digits and leaves exponent forms numeric", () => {
+  const result = parseExactPreview(`{"changes":[
+    {"change":9007199254740993},{"change":-1000000000000000001},
+    {"change":-0.000000000000000001},{"change":-1.000000000000000001},
+    {"change":-1e-18},{"change":2.5E+3}],"count":6}`);
+  expect(result).toEqual({
+    changes: ["9007199254740993", "-1000000000000000001", "-0.000000000000000001",
+      "-1.000000000000000001", -1e-18, 2500].map(change => ({ change })),
+    count: 6,
+  });
+});
+
+test("exact preview fails closed without reviver source digits", () => {
+  const parse = JSON.parse;
   try {
-    const { deps, steps } = tradeFixture([usdtChange("-1")]);
-    const manual = { ...deps, marketOutcomes: tradingDeps().marketOutcomes };
-    for (const [cmd, arg] of [[cmdApprove, "1"], [cmdClaim, market]] as const) {
-      for (const flag of fastFlags) await expect(cmd([arg, flag], manual)).rejects.toThrow("fast send applies to Blitz mints");
-      process.env.BAW_42_FAST = "off";
-      const plain = await printed(() => cmd([arg], manual));
-      process.env.BAW_42_FAST = "on";
-      expect(await printed(() => cmd([arg], manual))).toEqual(plain);
-      expect(plain.calls).toHaveLength(1);
-    }
-    expect(steps).toEqual([]);
-    await expect(cmdBuy([market, "1", "1", "--yes"], deps)).rejects.toThrow("--yes requires --fast");
-    expect(steps).toEqual([]);
-    await printed(() => cmdBuy([market, "1", "1", "--fast", "--yes"], deps));
-    expect(steps.at(-1)).toBe("receipt " + tradeHash);
+    JSON.parse = (text, revive) => parse(text, revive && function (this: unknown, key, value) {
+      return revive.call(this, key, value);
+    });
+    expect(() => parseExactPreview('{"change":-1.000000000000000001}')).toThrow("exact JSON number parsing unavailable");
   } finally {
-    if (saved === undefined) delete process.env.BAW_42_FAST;
-    else process.env.BAW_42_FAST = saved;
+    JSON.parse = parse;
   }
 });
 
@@ -1229,54 +1197,71 @@ test("exact preview parsing keeps big integers and falls back for exponent form"
   expect(typeof out.data.d.other).toBe("number");
 });
 
-test("buy --fast --yes treats a rejected warm execute as unconfirmed without retrying", async () => {
+test("buy --fast --yes treats a failed execute as unconfirmed without retrying", async () => {
   const { deps, steps } = tradeFixture([usdtChange("-1.014")]);
-  const { warm } = deps;
-  deps.warm = () => ({
-    ...warm(),
-    async send(args) {
-      steps.push(args.join(" "));
-      throw new Error("invalid execute output");
-    },
-  });
+  const { baw } = deps;
+  deps.baw = async (args: string[]) => {
+    if (args[1] !== "execute") return baw(args);
+    steps.push(args.join(" "));
+    throw new Error("invalid execute output");
+  };
   const { output } = await printed(async () => {
     await expect(cmdBuy([market, "1", "1", ...fastFlags], deps)).rejects.toThrow("buy: unconfirmed");
   });
   expect(output).toContain("invalid execute output");
-  expect(steps).toEqual(["spawn", "cold preview", "contract-call execute --requestId preview_123"]);
+  expect(steps).toEqual(["preview", "contract-call execute --requestId preview_123"]);
 });
 
-for (const late of [false, true]) {
-  test("fast Blitz waits on an early clean preview and " + (late ? "skips after cutoff" : "executes at open"), async () => {
+for (const unreadable of [false, true]) {
+  test("Blitz previews " + (unreadable ? "after the fallback when the block time is unreadable" : "on the open block") +
+    " and executes once", async () => {
     let time = 0;
     const clock = spyOn(Date, "now").mockImplementation(() => time);
     const calls: string[] = [];
     try {
-      const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes", "--fast"], {
+      const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], {
         ...tradingDeps(),
         upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
-        sleep: async ms => { time += ms + (late && time === 9800 && ms === 200 ? 9001 : 0); },
-        baw: async args => { calls.push("cold " + args[1]); throw new Error("unexpected cold call"); },
-        warm: () => ({
-          alive: () => true, discard() {},
-          async send(args) {
-            calls.push(args[1] + "@" + time);
-            if (args[1] === "preview") return cleanMint("early_hit");
-            return { success: true, data: { status: "BROADCASTED", txHash: tradeHash } };
-          },
-        }),
+        blockTime: async () => { if (unreadable) throw new Error("rpc down"); return Math.floor(time / 1000); },
+        sleep: async ms => { time += ms; },
+        baw: async args => {
+          calls.push(args[1] + "@" + time);
+          if (args[1] === "preview") return cleanMint("open_hit");
+          return { success: true, data: { status: "BROADCASTED", txHash: tradeHash } };
+        },
         receipt: async () => ({ status: "reverted", blockNumber: 1n, gasUsed: 1n }),
       }));
-      expect(calls).toEqual(late ? ["preview@9800"] : ["preview@9800", "execute@10000"]);
-      if (late) expect(output).toContain("execute skipped");
+      const at = unreadable ? 11500 : 10000;
+      expect(calls).toEqual([`preview@${at}`, `execute@${at}`]);
+      expect(output).toContain(unreadable ? "no block after the open seen yet; previewing anyway at +1.5s" : "open block seen at +0.0s");
     } finally { clock.mockRestore(); }
   });
 }
 
-for (const mode of ["--yes", "--dry-run"]) test(`Blitz ${mode} escapes cached pre-open simulation failures`, async () => {
+test("Blitz waits for a block after the open even when the wall clock has passed it", async () => {
   let time = 0;
   const clock = spyOn(Date, "now").mockImplementation(() => time);
-  const failed = new Set<string>();
+  const calls: string[] = [];
+  try {
+    await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], {
+      ...tradingDeps(),
+      upcomingRounds: async () => [{ roundId: 3, marketAddress: market, tradingStart: 10, raceStart: 20, tradingEnd: 20, raceEnd: 30 }],
+      blockTime: async () => (time < 10700 ? 9 : 10),
+      sleep: async ms => { time += ms; },
+      baw: async args => {
+        calls.push(`${args[1]}@${time}`);
+        if (args[1] === "preview") return time < 10700 ? { success: false, error: { code: 351805 } } : cleanMint("open_hit");
+        return { success: true, data: { status: "BROADCASTED", txHash: "0x" + "a".repeat(64) } };
+      },
+      receipt: async () => ({ status: "reverted", blockNumber: 1n, gasUsed: 1n }),
+    }));
+    expect(calls).toEqual(["preview@10700", "execute@10700"]);
+  } finally { clock.mockRestore(); }
+});
+
+for (const mode of ["--yes", "--dry-run"]) test(`Blitz ${mode} previews the exact mint once and skips the round if it fails`, async () => {
+  let time = 0;
+  const clock = spyOn(Date, "now").mockImplementation(() => time);
   const inputs: string[] = [];
   const executions: string[] = [];
   try {
@@ -1286,22 +1271,19 @@ for (const mode of ["--yes", "--dry-run"]) test(`Blitz ${mode} escapes cached pr
       sleep: async ms => { time += ms; },
       baw: async args => {
         if (args[1] === "preview") {
-          const data = args.at(-1)!;
-          inputs.push(data);
-          if (time < 10000) failed.add(data);
-          if (failed.has(data)) return { success: false, error: { code: 351805 } };
-          return cleanMint("after_open");
+          inputs.push(args.at(-1)!);
+          // Binance's node is a moment behind the block the skill saw at the open.
+          return time < 10200 ? { success: false, error: { code: 351805 } } : cleanMint("after_open");
         }
         executions.push(args[3]!);
         return { success: true, data: { status: "BROADCASTED", txHash: "0x" + "a".repeat(64) } };
       },
       receipt: async () => ({ status: "reverted", blockNumber: 1n, gasUsed: 1n }),
     }));
-    expect(failed.size).toBeGreaterThan(0);
-    expect(inputs.length).toBe(failed.size + 1);
-    expect(new Set(inputs).size).toBe(inputs.length);
-    expect(output).toContain("first clean preview");
-    expect(executions).toEqual(mode === "--yes" ? ["after_open"] : []);
+    expect(inputs).toHaveLength(1);
+    expect(executions).toEqual([]);
+    expect(output).toContain("no clean preview before the cutoff (1 preview");
+    if (mode === "--yes") expect(output).toContain("Missed the window");
   } finally { clock.mockRestore(); }
 });
 
@@ -1414,4 +1396,68 @@ test("blitz --quote warns about a short allowance or balance and still quotes; -
   expect(output).toContain("WARNING: USDT balance below round cost 1. --yes will refuse");
   expect(deps.baw).not.toHaveBeenCalled();
   await expect(cmdBlitz(["1", "1", "--round", "3", "--dry-run"], deps)).rejects.toThrow("Router allowance 0 < 1 USDT");
+});
+
+test("waitForOpenBlock watches from 0.5s before the open and gives up at the deadline", async () => {
+  let time = 0;
+  const reads: number[] = [];
+  const sleep = async (ms: number) => { time += ms; };
+  const seen = await waitForOpenBlock(10, 14_000, async () => { reads.push(time); return time >= 10_300 ? 10 : 9; }, () => time, sleep);
+  expect(seen).toEqual({ at: 10_300, seen: true });
+  expect(reads[0]).toBe(9_500);
+  time = 0;
+  // A chain stuck before the open: the fallback previews at +1.5s only if that is before the deadline.
+  expect(await waitForOpenBlock(10, 11_000, async () => 9, () => time, sleep)).toBeNull();
+  time = 0;
+  expect(await waitForOpenBlock(10, 14_000, async () => 9, () => time, sleep)).toEqual({ at: 11_500, seen: false });
+  time = 0;
+  expect(await waitForOpenBlock(10, 14_000, async () => 10, () => time, sleep, () => true)).toBeNull();
+});
+
+const unitCaps = { autoSend: true, perTrade: unit, dailySpend: 10n * unit, dailyLoss: 10n * unit, updatedAt: "" };
+
+test("Blitz --yes refuses without the user's auto-send limits; --quote only warns", async () => {
+  for (const [limits, message] of [
+    [null, "no limits set"],
+    [{ ...unitCaps, autoSend: false }, "turned off"],
+    [{ ...unitCaps, perTrade: unit / 2n }, "per-trade limit of 0.5 USDT"],
+  ] as const) {
+    const baw = mock(async () => { throw new Error("unexpected baw"); });
+    const deps = { ...tradingDeps(), baw, limits: memoryLimits(limits).deps };
+    await expect(cmdBlitz(["1", "1", "--round", "3", "--market", market, "--yes"], deps)).rejects.toThrow(message);
+    const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, "--quote"], deps));
+    expect(output).toContain("WARNING: ");
+    expect(output).toContain(message);
+    expect(baw).not.toHaveBeenCalled();
+  }
+});
+
+test("Blitz refuses a round whose API trading window disagrees with the chain", async () => {
+  const deps = tradingDeps();
+  const listed = await deps.marketOutcomes();
+  const round = (await deps.upcomingRounds()).find(r => r.roundId === 3)!;
+  await expect(cmdBlitz(["1", "1", "--round", "3", "--market", market, "--quote"], {
+    ...deps, marketOutcomes: async () => ({ ...listed, timestampStart: round.tradingStart - 1, timestampEnd: round.tradingEnd }),
+  })).rejects.toThrow("42's API and the chain disagree");
+  const { output } = await printed(() => cmdBlitz(["1", "1", "--round", "3", "--market", market, "--quote"], {
+    ...deps, marketOutcomes: async () => ({ ...listed, timestampStart: round.tradingStart, timestampEnd: round.tradingEnd }),
+  }));
+  expect(output).toContain("--yes");
+});
+
+test("buy and sell --fast --yes need auto-send on; a buy counts against the caps and today's spending", async () => {
+  for (const cmd of [cmdBuy, cmdSell]) {
+    const { deps, steps } = tradeFixture(cmd === cmdBuy ? [usdtChange("-1.014")] : [sold("1"), usdtChange("0.95")]);
+    deps.limits = memoryLimits({ ...unitCaps, autoSend: false }).deps;
+    await expect(printed(() => cmd([market, "1", "1", ...fastFlags], deps))).rejects.toThrow("Auto-send is turned off");
+    expect(steps).toEqual([]);
+  }
+  const { deps, steps } = tradeFixture([usdtChange("-1.014")]);
+  deps.limits = memoryLimits({ ...unitCaps, perTrade: unit }).deps;
+  await expect(printed(() => cmdBuy([market, "1", "1", ...fastFlags], deps))).rejects.toThrow("per-trade limit");
+  expect(steps).toEqual([]);
+  const ok = memoryLimits();
+  deps.limits = ok.deps;
+  await printed(() => cmdBuy([market, "1", "1", ...fastFlags], deps));
+  expect(ok.state.usage.spent).toBe(1014n * unit / 1000n);
 });

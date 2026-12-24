@@ -15,7 +15,7 @@ export function assessVersion(version?: string) {
   if (!version) return { level: "FAIL", message: `could not run baw --version. Install with ${INSTALL_BAW}` };
   const order = Bun.semver.order(version, REQUIRED_BAW_VERSION);
   if (order < 0) return { level: "FAIL", message: `baw ${version} is out of date. Run ${INSTALL_BAW} then baw auth signin` };
-  if (order > 0) return { level: "WARN", message: `baw ${version} is newer than the version this skill is tested with; fast send falls back to normal calls` };
+  if (order > 0) return { level: "WARN", message: `baw ${version} is newer than the version this skill is tested with` };
   return { level: "OK", message: `baw ${version}` };
 }
 

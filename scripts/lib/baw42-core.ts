@@ -56,6 +56,48 @@ export function resolvedWinner(m: { resolvedAnswer: string | null; outcomes?: { 
   throw new Error(`the market resolved to "${safeText(raw, 40)}", which is not one of its outcomes (several winning outcomes, a tie, which this version cannot claim). Nothing was claimed; check the market on 42.space before doing anything else`);
 }
 
+/** What the market contract itself says. Outcome token names read "OT <outcome> Tether USD". */
+export type ChainMarket = {
+  numOutcomes: number; names: string[]; isFinalised: boolean; answer: bigint; timestampStart: number; timestampEnd: number;
+};
+type ApiMarket = { status: string; resolvedAnswer: string | null; outcomes: { tokenId: string; name: string }[] };
+
+/** Checks 42's API against the chain and takes the result from the chain. Outcomes must be the market's own
+ * tokens (1 << index, all of them) with the names the contract gives them; the status and winner come from
+ * readState, so a wrong or compromised API can neither relabel outcomes nor declare a result. */
+export function reconcileOutcomes<T extends ApiMarket>(market: string, api: T, chain: ChainMarket):
+  T & { timestampStart: number; timestampEnd: number } {
+  const fail = (detail: string) => {
+    throw new Error(`42's API and the chain disagree about ${market} (${detail}); nothing was sent. Check the market on 42.space`);
+  };
+  for (const o of api.outcomes) if (!/^\d+$/.test(String(o.tokenId))) fail(`unexpected tokenId ${safeText(String(o.tokenId), 40)}`);
+  const outcomes = [...api.outcomes].sort((a, b) => (BigInt(a.tokenId) < BigInt(b.tokenId) ? -1 : 1));
+  if (outcomes.length !== chain.numOutcomes) fail(`the API lists ${outcomes.length} outcomes, the contract has ${chain.numOutcomes}`);
+  outcomes.forEach((o, i) => {
+    if (!/^\d+$/.test(o.tokenId) || BigInt(o.tokenId) !== 1n << BigInt(i)) fail(`unexpected tokenId ${safeText(o.tokenId, 40)}`);
+    if (chain.names[i] !== `OT ${o.name} Tether USD`)
+      fail(`tokenId ${o.tokenId} is "${safeText(o.name, 60)}" in the API but "${safeText(chain.names[i] ?? "", 80)}" on-chain`);
+  });
+  const finalised = chain.isFinalised;
+  return {
+    ...api,
+    outcomes,
+    status: finalised ? "finalised" : api.status === "finalised" ? "pending_resolution" : api.status,
+    resolvedAnswer: finalised ? String(chain.answer) : null,
+    timestampStart: chain.timestampStart,
+    timestampEnd: chain.timestampEnd,
+  };
+}
+
+/** A Blitz round's trading window must match the market contract's own start and end. */
+export function assertRoundOnChain(market: string, round: { tradingStart: number; tradingEnd: number },
+  chain: { timestampStart?: number; timestampEnd?: number }) {
+  if (chain.timestampStart === undefined) return;
+  if (round.tradingStart !== chain.timestampStart || round.tradingEnd !== chain.timestampEnd)
+    throw new Error(`42's API and the chain disagree about ${market} (trading ${round.tradingStart}-${round.tradingEnd} in the API, ` +
+      `${chain.timestampStart}-${chain.timestampEnd} on-chain); nothing was sent`);
+}
+
 export function assertSupportedMarketVersion(version: number | bigint, market: Address): void {
   if (version !== 2 && version !== 2n) {
     throw new Error(`${market} has unsupported market version ${version} (only V2 is supported)`);
@@ -99,15 +141,11 @@ export function mintCalldata(
 }
 
 export function multiMintCalldata(market: Address, wallet: Address,
-  legs: readonly { token: bigint; stake: bigint; otOut: bigint; minOut: bigint }[], integrator: IntegratorConfig,
-  minOutOffset = 0n): Hex {
-  if (minOutOffset < 0n || minOutOffset >= 1_000_000n) throw new Error("Invalid mint minOut offset");
+  legs: readonly { token: bigint; stake: bigint; otOut: bigint; minOut: bigint }[], integrator: IntegratorConfig): Hex {
   if (!legs.length || new Set(legs.map(l => l.token)).size !== legs.length) throw new Error("Invalid mint legs");
-  // The offset only makes each Binance preview unique; it must never remove a leg's slippage floor.
-  if (legs.some(l => l.minOut <= minOutOffset)) throw new Error("Invalid mint minOut offset");
   const calls = legs.map(({ token, stake, otOut, minOut }) => ({
     allowFailure: false,
-    callData: mintCalldata(market, wallet, token, stake, otOut, minOut - minOutOffset, Number(fmt(stake)), integrator),
+    callData: mintCalldata(market, wallet, token, stake, otOut, minOut, Number(fmt(stake)), integrator),
   }));
   return calls.length === 1 ? calls[0]!.callData :
     encodeFunctionData({ abi: routerV2Abi, functionName: "multicall", args: [calls] });

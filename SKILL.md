@@ -10,7 +10,7 @@ description: |
 license: MIT
 metadata:
   author: 42.space
-  version: '1.1.1'
+  version: '1.2.0'
   requiredCliVersion: '1.13.3'
   requires:
     skills:
@@ -65,11 +65,17 @@ risk checks) and then `baw contract-call execute`. See `SECURITY.md` for the ful
    that number as `--confirm-budget`; never fill it in yourself from `--budget`. Changing picks, stakes or any limit
    needs a new yes. Never start `--live` from a general request like "trade Blitz for me".
 3a. **`buy … --fast --yes` / `sell … --fast --yes` sends that one trade on its own** right after a preview
-   passes the strict gate, without showing the preview first. Use it only when the user asks for fast send on
+   passes the strict gate, without showing the preview first. Use it only when the user asks to send it automatically on
    an ordinary market, and only after: (a) the same command without `--fast --yes` was run and its quote
    (picks, amounts, fees, minimum received) shown; (b) telling the user "this will send the trade automatically
    without showing you the preview"; and (c) their explicit yes to that exact trade. Each trade needs its own
    yes. Approvals and claims are never sent this way.
+3b. **Auto-send limits belong to the user; never change them for them.** Rules 2, 3 and 3a only work while
+   the user has turned auto-send on and set their own limits (per trade, daily spend, daily loss; see "Auto-send
+   limits" below). Never run `limits set` or `limits on` on the user's behalf, and never try to satisfy their
+   terminal confirmation (no pseudo-terminals, `script`, `expect`, piped input or similar). When a send is refused
+   for a limit, show the user the exact message and tell them they can change it in their own terminal if they
+   want to. You may run `limits` (to show them) and `limits off`, or lower a limit, whenever the user asks.
 4. Show every quote's numbers to the user, including the **fees** (protocol, plus integrator if one is set) and the
    minimum they will receive. Use the numbers the script prints; don't compute your own. Show the full
    market address (never a shortened one) and remind the user to do their own research before they confirm.
@@ -148,8 +154,10 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 | `buy <market> <picks> <usdt> [slip%]` | Buy one or more outcomes. USDT is per outcome (default slippage 5%) |
 | `check` | `baw` version, wallet sign-in and the latest published `baw` (run first in every session) |
 | `terms` / `terms accept` | Show whether the user agreed to 42.space's Terms of Use / record that they did (rule 0) |
+| `limits` | Show the auto-send switch, the user's limits and today's auto-sent spending |
+| `limits set --per-trade <usdt> --daily-spend <usdt> --daily-loss <usdt>` / `limits on` / `limits off` | Change them. Turning auto-send on or raising a limit needs the user to type yes in their own terminal; the user runs these, not the agent (rule 3b) |
 | `sell <market> <tokenIds> [amount\|all] [slip%]` | Quote + transactions to sell |
-| `buy …` / `sell …` with `--fast --yes` | Send that one trade automatically after a strict preview gate, over a warm connection. **Sends without asking** (rule 3a) |
+| `buy …` / `sell …` with `--fast --yes` | Send that one trade automatically after a strict preview gate, within the auto-send limits. **Sends without asking** (rule 3a) |
 | `claim <market>\|all` | Prepare one claim or use `claim all` to include Blitz winners via 42’s claimable-positions endpoint. Preview, confirm and wait separately for each |
 | `approve <usdt>` | Transaction setting the Router's USDT allowance to exactly `<usdt>` (`0` revokes) |
 | `wait <txHash>` | Wait until a transaction is mined |
@@ -157,8 +165,8 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 | `blitz <picks> <usdt> [--round <roundId>] --quote` | Quote a round at least 60 s away (or the given round, if more than 8 s away) and print the exact `--yes` command; sends nothing, doesn't wait. |
 | `blitz <picks> <usdt> --dry-run` | Rehearse the next round: previews, never sends |
 | `blitz <picks> <usdt> --round <roundId> --market <address> --yes` | Enter that round and claim if it wins. **Sends without asking** (rule 2). Run it exactly as `--quote` printed it; `--yes` refuses without `--market`. |
-| `blitz auto --pick <picks> [--stake <usdt>] --budget <usdt> --max-rounds <n> --max-losses <n> [--min-bnb <bnb>]` | Rehearse automatic trading: previews each round inside its window, never sends, counts every round as lost |
-| `… same … --live --confirm-budget <usdt>` | Trade round after round until a limit stops it. **Sends without asking** (rule 3). |
+| `blitz auto --pick <picks> [--stake <usdt>] --budget <usdt> --max-rounds <n> --max-losses <n> [--take-profit <usdt>] [--max-minutes <n>] [--min-bnb <bnb>]` | Rehearse automatic trading: previews each round inside its window, never sends, counts every round as lost |
+| `… same … --live --confirm-budget <usdt>` | Trade round after round until a limit stops it, within the auto-send limits. **Sends without asking** (rule 3). |
 
 ## Workflow: buy, sell, claim
 
@@ -309,41 +317,41 @@ profitable, don't describe expected returns, and don't suggest raising the stake
 repeat the plan back, end with: "This is your plan, not a recommendation. Not financial advice." If they
 have no preference, offer the smallest setting (one round, the minimum stake) so they can see how a round settles first.
 
-### Fast send (on for Blitz, off elsewhere)
+### How a Blitz mint is sent
 
-**Why.** Every `baw` call is a new program that opens a fresh connection to Binance, which costs about 1 s
-on a typical network before the request is even sent. A Blitz mint needs two calls (preview, then execute),
-and on a measured Mac it landed about 5 s after trading opened. The base price may last only 5 s, so those
-seconds decide whether the user gets the base price.
+**Why the timing matters.** The base price may last only 5 s, and 42's market contract rejects a mint in any
+block before trading opens. Every `baw` transaction is a preview (Binance simulates it and runs its risk checks)
+followed by an execute.
 
-**What it does.**
-- About 3 s before trading opens, the skill starts a few `baw` processes through its launcher
-  (`scripts/lib/baw-warm.mjs`). Each one opens the connection to Binance early, with a request to a public
-  Binance endpoint, and waits.
-- Previews then go out 0.2 s before trading opens (1 s before, if the warm processes can't start). Previews
-  that reach Binance before the first block after opening come back not clean and are ignored. Nothing is
-  signed by a preview.
-- Each preview in a round lowers the minimum tokens by a few wei (preview 0, 1, 2, …), because Binance
-  caches a failed simulation per identical request: an early preview that fails before trading opens would
-  otherwise make every identical preview after it fail. The difference is about 10⁻¹⁸ tokens per preview.
-- The first clean preview is executed through a process that is already connected.
-- `baw` itself runs unmodified inside each process; the launcher only accepts `contract-call preview` and
-  `contract-call execute`, and never reads the wallet session.
-- The preview gate, the cutoff, and "exactly one execute" are unchanged.
+- From 0.5 s before trading opens, the skill reads the latest BSC block every 0.1 s, and sends the preview as soon
+  as a block at or after the trading start exists (at +1.5 s if none is seen, for example when the RPC is down).
+- It previews the **exact** mint **once**, through the normal `baw` CLI. Binance caches a failed simulation per
+  identical request, so a failed preview is never repeated: the round is skipped and nothing is sent.
+- A clean preview that passes the gate is executed at once. If Binance rejects that execute before broadcasting
+  it, the same mint is previewed and executed again (at most 3 times), never after the cutoff.
+- In live tests on 24 Dec 2026 this broadcast mints 1.8 to 2.3 s after trading opened, all at the base price.
+  On a slow connection to Binance a mint can land later and miss the base price; then it reverts, costing only gas.
 
-**Defaults.** On for Blitz mints (`blitz … --yes`, `blitz auto`). Off for ordinary `buy` and `sell`, where the
-user normally reviews each preview, so a second doesn't matter. To use it there, the user must turn it on:
-`buy … --fast --yes` or `sell … --fast --yes` (rule 3a) previews once, passes the strict gate (buy: Router
-target, at most the quoted stake plus fees in USDT; sell: at least the quoted minimum USDT in, only the sold
-outcome tokens out, at most the sold amount; no risks, approvals or App confirmation) and executes at once
-over a warm connection. If an approval is needed first, it prints it and sends nothing. `--fast` without
-`--yes` changes nothing, and `--yes` needs `--fast` typed on the same command. Approvals and claims never use
-fast send. `BAW_42_FAST=on|off` sets the default for Blitz; a flag wins over it. It never turns on auto-send for
-ordinary trades.
+### Auto-send limits (the user's own)
 
-**Turning it off.** `--no-fast` (or `BAW_42_FAST=off`) makes each call open its own connection again. Before
-the user turns it off for Blitz, tell them the trade-off: the mint lands about 1–2 s later, so it is more likely
-to miss the base price and revert, costing only gas. The skill prints the same warning.
+Every transaction the skill sends without showing a preview to a person (`blitz … --yes`, `blitz auto … --live`,
+`buy|sell … --fast --yes`) also needs the user's own limits, kept on their machine:
+
+| Limit | Meaning |
+|---|---|
+| Switch | Off until the user turns it on (`limits on`). `limits off` stops all auto-sends at once |
+| `--per-trade <usdt>` | Most one auto-sent trade may spend: a Blitz round's total cost, or a buy's USDT |
+| `--daily-spend <usdt>` | Most the skill may auto-send in buys and mints per UTC day |
+| `--daily-loss <usdt>` | Most it may be down per UTC day: today's auto-sent spending minus USDT back from today's claims. Open positions count as lost until claimed, so this also caps what is at risk at once |
+
+- The user sets them in their own terminal: `bun scripts/baw-42.ts limits set --per-trade 1 --daily-spend 10
+  --daily-loss 5`, then `limits on`. Turning auto-send on or raising a limit asks them to type `yes` there; an
+  agent's command has no terminal, so it is refused. Lowering a limit or turning it off never asks (rule 3b).
+- When a limit would be crossed, nothing is sent: a single command stops with the reason; `blitz auto` stops with
+  `reason: "limits"` and the message. `--quote` only warns.
+- Sells spend no USDT, so they need only the switch. Manual trades (preview shown, user's yes) are not limited.
+- These limits are enforced by this skill's code. The Router allowance (see `blitz auto` below) is the on-chain
+  cap. Binance's own wallet limits (Developer Mode) apply on top.
 
 ### Blitz commands
 
@@ -384,13 +392,15 @@ through the user's plan with them (see "Help the user set their own strategy").
 | `--budget <usdt>` | Most the session may lose. A round is entered only if realised loss (settled costs − credited claims, never below 0) + pending costs (including unsettled or unclaimed rounds carried over from an earlier session) + next round cost ≤ budget. Unclaimed winnings count as lost until claimed. |
 | `--max-rounds <n>` | Stop after entering n rounds |
 | `--max-losses <n>` | Stop after n consecutive rounds with expected payout below total cost or unreadable payout. Break-even counts as a win. |
+| `--take-profit <usdt>` | Optional. Stop entering once settled winnings minus settled stakes reach this (`reason: "take profit"`); pending rounds still settle and are claimed |
+| `--max-minutes <n>` | Optional. Stop entering new rounds n minutes after the session starts (`reason: "time limit"`) |
 | `--live --confirm-budget <usdt>` | Send for real. `--confirm-budget` must equal `--budget`. Without `--live` it is a dry run. |
 
 A winning token can still leave a round at a loss. Claim it even then, subject to the same gate.
 For `all`, check the total against the budget each round. Fixed totals above budget are rejected at startup.
 
-It also stops on session expiry (`session_expired`), in live mode on low or unreadable BNB (`low_gas` or `gas_unknown`, warnings in dry runs), when the USDT allowance or balance is below the round cost (it never approves on its own; it
-prints `approve <max rounds × maximum round cost>`, using the largest observed cost for `all`), 3 rounds in a row are skipped, the wallet lock is lost, a send's
+It also stops on session expiry (`session_expired`), in live mode on low or unreadable BNB (`low_gas` or `gas_unknown`, warnings in dry runs), when an auto-send limit would be crossed (`limits`), when the USDT allowance or balance is below the round cost (it never approves on its own; it
+prints `approve <max rounds × maximum round cost>`, using the largest observed cost for `all`), when the allowance is **above** what the rest of the session can stake (`allowance_above_cap`: rounds left × round cost; it prints the `approve` command for exactly that, so the allowance is also the on-chain cap on the session), 3 rounds in a row are skipped, the wallet lock is lost, a send's
 outcome is unknown, no round is listed, or on an error outside a round. A problem with one round (bad
 data, failed quote, unreadable price clock, no clean preview before the cutoff, 3 executes rejected before broadcast) skips that round. In a dry run, a short allowance or balance only
 emits a `warning` and the rehearsal continues. Ctrl-C (SIGINT/SIGTERM) stops new entries, finishes any send in progress, then
@@ -500,6 +510,7 @@ disputed) → `finalised` (winners can claim).
 | One transaction at a time | The wallet sends one transaction at a time, so Blitz rounds can be missed |
 | Auto needs a live process | It stops when the process or wallet session ends; nothing restarts it, by design |
 | Indexer lag | `positions` and `markets` read 42's API, which can lag the chain. Sell and claim re-check balances on-chain |
+| 42's API is partly trusted | Before building or claiming a trade, outcome tokenIds, names and count, a Blitz round's trading window, the market status and the winner are checked against (or read from) the market contract; any mismatch stops with "42's API and the chain disagree". The question text, categories and the list of Blitz rounds still come from the API (each round's market must still pass `isMarketVersion` and the timing check) |
 | Developer Mode limits | Binance's daily limit, 7-day expiry and balance cap apply to every 42 trade |
 
 ## Disclaimer

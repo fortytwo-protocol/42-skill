@@ -31,9 +31,17 @@ CLI. The skill never holds or asks for a key.
 (or their agent, after asking the user) runs the preview and execute. Only `blitz … --yes` (one round) and
 `blitz auto … --live` (round after round, within a required loss budget and round/losing-streak limits)
 execute on their own, behind a strict preview check, because Blitz's base-price window lasts only seconds.
-Blitz mints use **fast send** by default (connections to Binance opened before trading opens, previews sent
-just before it) to land earlier; `--no-fast` turns it off. Ordinary `buy`/`sell` use it, and send on their
-own, only when the user asks for `--fast --yes`. See "Fast send" in `SKILL.md`.
+A Blitz mint is previewed once, as soon as BSC has a block after trading opens, through the normal `baw` CLI.
+Ordinary `buy`/`sell` send on their own only when the user asks for `--fast --yes`.
+
+**Auto-send limits.** Every automatic send also needs the user's own limits: an on/off switch (off by default),
+a per-trade cap, a daily spend cap and a daily loss cap, set with `limits` in the user's own terminal. Turning
+auto-send on or raising a limit asks the user to type `yes` there, so an agent cannot do it for them. `blitz auto`
+also refuses a Router allowance larger than the rest of the session can stake, which makes the allowance an
+on-chain cap, and takes optional `--take-profit` and `--max-minutes` stops. See "Auto-send limits" in `SKILL.md`.
+
+**42's API is checked against the chain.** Outcome tokenIds, names and count, a Blitz round's trading window, the
+market status and the winner are read from or checked against the market contract before a trade is built or claimed.
 
 ### Blitz picks and costs
 
@@ -82,10 +90,10 @@ separate minimum per outcome. If one fails, all swaps revert.
 | `baw` CLI, `@binance/agentic-wallet` 1.13.3 (Node 18+) | The Agentic Wallet: preview, sign, broadcast |
 | The `binance-agentic-wallet` skill (for agents) | How to sign in and use `baw` |
 
-No root access, no key material, no telemetry. The only files written are `blitz auto`'s lock and journal and
-the Terms acceptance record, in a per-user 0700 state directory (see `SECURITY.md`). The script starts only `baw`,
-plus `node` for fast send, `npm view` for `check` and `ps` for `blitz auto` lock checks (argument arrays, no
-shell).
+No root access, no key material, no telemetry. The only files written are `blitz auto`'s lock and journal, the
+Terms acceptance record and the auto-send limits with today's usage, in a per-user 0700 state directory (see
+`SECURITY.md`). The script starts only `baw`, plus `npm view` for `check` and `ps` for `blitz auto` lock checks
+(argument arrays, no shell).
 
 ## Before you trade
 

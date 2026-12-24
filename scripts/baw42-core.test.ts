@@ -457,24 +457,39 @@ test("safeLines keeps line breaks and indentation but strips control and format 
   expect(safeLines("x".repeat(5), 3)).toBe("xx…");
 });
 
-test("mint offsets lower each quoted minimum by wei, never to zero, and enforce the cap", () => {
+test("multi-leg mint uses each quoted minimum exactly", () => {
   const config = loadIntegrator({});
   const legs = [90n, 27n].map((minOut, i) => ({
     token: BigInt(i + 1), stake: 10n ** 18n, otOut: 100n, minOut,
   }));
-  const encode = (offset?: bigint) => multiMintCalldata(market, wallet, legs, config, offset);
-  expect(encode(0n)).toBe(encode());
-  for (const offset of [7n, 26n]) {
-    const decoded = decodeFunctionData({ abi: routerV2Abi, data: encode(offset) });
-    if (decoded.functionName !== "multicall") throw new Error("expected multicall");
-    expect(decoded.args[0]).toHaveLength(2);
-    decoded.args[0].forEach(({ callData }, i) => {
-      const swap = decodeFunctionData({ abi: routerV2Abi, data: callData });
-      if (swap.functionName !== "swap") throw new Error("expected swap");
-      const minimum = legs[i]!.minOut - offset;
-      expect(swap.args[3].minOutOrMaxIn).toBe(minimum);
-    });
-  }
-  // An offset that would reach a leg's minimum (27) would remove its slippage floor: refuse.
-  for (const offset of [-1n, 27n, 28n, 999_999n, 1_000_000n]) expect(() => encode(offset)).toThrow("offset");
+  const decoded = decodeFunctionData({ abi: routerV2Abi, data: multiMintCalldata(market, wallet, legs, config) });
+  if (decoded.functionName !== "multicall") throw new Error("expected multicall");
+  expect(decoded.args[0]).toHaveLength(2);
+  decoded.args[0].forEach(({ callData }, i) => {
+    const swap = decodeFunctionData({ abi: routerV2Abi, data: callData });
+    if (swap.functionName !== "swap") throw new Error("expected swap");
+    expect(swap.args[3].minOutOrMaxIn).toBe(legs[i]!.minOut);
+  });
+});
+
+test("reconcileOutcomes checks outcomes against the chain and takes status and winner from it", async () => {
+  const { reconcileOutcomes } = await import("./lib/baw42-core.ts");
+  const api = { question: "q", status: "live", resolvedAnswer: null as string | null,
+    outcomes: [{ tokenId: "2", name: "ETH Win" }, { tokenId: "1", name: "BTC Win" }] };
+  const chain = { numOutcomes: 2, names: ["OT BTC Win Tether USD", "OT ETH Win Tether USD"], isFinalised: false,
+    answer: 0n, timestampStart: 10, timestampEnd: 22 };
+  const ok = reconcileOutcomes(market, api, chain);
+  expect(ok.outcomes.map(o => o.tokenId)).toEqual(["1", "2"]);
+  expect(ok).toMatchObject({ status: "live", resolvedAnswer: null, timestampStart: 10, timestampEnd: 22 });
+  // The API cannot declare a result the chain has not finalised, nor hide one it has.
+  expect(reconcileOutcomes(market, { ...api, status: "finalised", resolvedAnswer: "2" }, chain))
+    .toMatchObject({ status: "pending_resolution", resolvedAnswer: null });
+  expect(reconcileOutcomes(market, { ...api, resolvedAnswer: "2" }, { ...chain, isFinalised: true, answer: 1n }))
+    .toMatchObject({ status: "finalised", resolvedAnswer: "1" });
+  for (const [bad, message] of [
+    [{ ...api, outcomes: [{ tokenId: "1", name: "ETH Win" }, { tokenId: "2", name: "BTC Win" }] }, "on-chain"],
+    [{ ...api, outcomes: [{ tokenId: "1", name: "BTC Win" }] }, "lists 1 outcomes"],
+    [{ ...api, outcomes: [{ tokenId: "1", name: "BTC Win" }, { tokenId: "4", name: "ETH Win" }] }, "unexpected tokenId 4"],
+    [{ ...api, outcomes: [{ tokenId: "1", name: "BTC Win" }, { tokenId: "0x2", name: "ETH Win" }] }, "disagree"],
+  ] as [typeof api, string][]) expect(() => reconcileOutcomes(market, bad, chain)).toThrow(message);
 });

@@ -12,7 +12,7 @@ const missing = (): never => { throw new Error("ENOENT"); };
 const current = () => required;
 const newer = () => "1.14.0";
 const older = () => "1.9.9";
-const warning = "WARN baw 1.14.0 is newer than the version this skill is tested with; fast send falls back to normal calls";
+const warning = "WARN baw 1.14.0 is newer than the version this skill is tested with";
 
 async function check(readBawVersion = current, readLatestVersion = current, status = "CONNECTED") {
   const lines: string[] = [];

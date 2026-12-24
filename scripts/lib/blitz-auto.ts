@@ -1,4 +1,3 @@
-import { fastOptions } from "./fast-send.ts";
 import { randomInt } from "node:crypto";
 import type { JournalRound } from "./blitz-lock.ts";
 import { maxUint256, parseUnits, type Address } from "viem";
@@ -139,12 +138,13 @@ export function selectLegs(plan: PickPlan, outcomes: { tokenId: string; name: st
 }
 
 export function parseAuto(argv: string[]) {
-  const { args, mintFast, fast } = fastOptions(argv);
+  const args = argv;
   const flags = new Map<string, string>();
   const confirm = "Use --confirm-budget <usdt> equal to --budget to confirm the amount you can lose";
   for (let i = 0; i < args.length; i++) {
     const key = args[i]!;
-    if (flags.has(key) || !["--min-bnb", "--reconciled", "--live", "--confirm-budget", "--pick", "--stake", "--budget", "--max-rounds", "--max-losses"].includes(key))
+    if (flags.has(key) || !["--min-bnb", "--reconciled", "--live", "--confirm-budget", "--pick", "--stake", "--budget", "--max-rounds", "--max-losses",
+      "--take-profit", "--max-minutes"].includes(key))
       throw new Error(`Unknown or duplicate flag ${key}`);
     const value = key === "--live" || key === "--reconciled" ? "true" : args[++i];
     if (!value || value.startsWith("--")) throw new Error(key === "--confirm-budget" ? confirm : `Missing value for ${key}`);
@@ -169,7 +169,11 @@ export function parseAuto(argv: string[]) {
   const pick = parsePicks(raw, flags.get("--stake"));
   if (pick.cost > budget) throw new Error("round cost exceeds --budget");
   const minBnb = money(flags.get("--min-bnb") ?? "0.001", "--min-bnb");
-  return { mintFast, fast, minBnb, reconciled: flags.has("--reconciled"), budget, live, pick, maxRounds: count("--max-rounds"), maxLosses: count("--max-losses") } as const;
+  const takeProfit = flags.has("--take-profit") ? money(flags.get("--take-profit")!, "--take-profit") : undefined;
+  if (takeProfit === 0n) throw new Error("--take-profit must be above 0");
+  const maxMinutes = flags.has("--max-minutes") ? count("--max-minutes") : undefined;
+  return { minBnb, reconciled: flags.has("--reconciled"), budget, live, pick, maxRounds: count("--max-rounds"),
+    maxLosses: count("--max-losses"), takeProfit, maxMinutes } as const;
 }
 
 export type Entry = { id: string; market: Address; legs: Leg[]; cost: bigint; raceEnd: number; winner?: Leg };
@@ -178,7 +182,10 @@ export function safeToClaim(now: number, nextStart?: number) {
 }
 
 export class Session {
-  constructor(readonly config: ReturnType<typeof parseAuto>) {}
+  readonly startedAt: number;
+  constructor(readonly config: ReturnType<typeof parseAuto>, readonly clock: () => number = () => 0) {
+    this.startedAt = clock();
+  }
   readonly markets = new Set<Address>();
   readonly pending: Entry[] = [];
   readonly carriedOver = new Map<Address, JournalRound>();
@@ -208,8 +215,12 @@ export class Session {
   private settledCost = 0n;
   // Floored at 0: winnings never raise the session's exposure above the budget.
   get netLoss() { const loss = this.settledCost - this.claimed; return loss > 0n ? loss : 0n; }
+  /** Settled winnings minus settled stakes; pending rounds don't count until they settle. */
+  get netProfit() { return this.claimed - this.settledCost; }
   checkLimits(nextCost = this.config.pick.cost) {
     if (this.entered >= this.config.maxRounds) this.reason ||= "max rounds";
+    if (this.config.takeProfit !== undefined && this.netProfit >= this.config.takeProfit) this.reason ||= "take profit";
+    if (this.config.maxMinutes !== undefined && this.clock() - this.startedAt >= this.config.maxMinutes * 60) this.reason ||= "time limit";
     if (nextCost > this.config.budget || this.netLoss + this.atRisk + nextCost > this.config.budget) this.reason ||= "budget";
     return this.reason;
   }
