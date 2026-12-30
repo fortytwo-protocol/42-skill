@@ -10,7 +10,7 @@ description: |
 license: MIT
 metadata:
   author: 42.space
-  version: '1.2.0'
+  version: '1.3.0'
   requiredCliVersion: '1.13.3'
   requires:
     skills:
@@ -149,6 +149,7 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 |---|---|
 | `wallet` | Agentic Wallet BSC address, BNB, USDT, USDT approved to the 42 Router |
 | `markets [--status live\|ended\|finalised] [--category <slug>] [--search <text>] [--limit <n>]` | Browse by volume without a wallet. Defaults to 20 live markets, max 50. Search checks up to 500 markets |
+| `points [--json]` | The connected wallet's 42 Points (total, weekly, used on Empower, available, published weeks) and Charge (balance, last 7 days). Signs one read-only message (no transaction, no gas; see "42 Points and Charge") |
 | `positions [wallet]` | Open positions and totals for the given or connected wallet, plus claimable winners including Blitz rounds via 42’s claimable-positions endpoint |
 | `market <market>` | Question, status, outcomes with tokenIds and prices |
 | `buy <market> <picks> <usdt> [slip%]` | Buy one or more outcomes. USDT is per outcome (default slippage 5%) |
@@ -167,6 +168,29 @@ they print the quote and the `baw contract-call preview` command(s) to run.
 | `blitz <picks> <usdt> --round <roundId> --market <address> --yes` | Enter that round and claim if it wins. **Sends without asking** (rule 2). Run it exactly as `--quote` printed it; `--yes` refuses without `--market`. |
 | `blitz auto --pick <picks> [--stake <usdt>] --budget <usdt> --max-rounds <n> --max-losses <n> [--take-profit <usdt>] [--max-minutes <n>] [--min-bnb <bnb>]` | Rehearse automatic trading: previews each round inside its window, never sends, counts every round as lost |
 | `… same … --live --confirm-budget <usdt>` | Trade round after round until a limit stops it, within the auto-send limits. **Sends without asking** (rule 3). |
+
+## 42 Points and Charge
+
+`points` reads the connected wallet's own points and Charge from 42's Points site (`points.42.space`). Run it when
+the user asks about their points or Charge. In Chinese, Charge is **蓄力值**; use that term, not a literal
+translation.
+
+- It asks the site for a one-time message, checks every field (it signs only the "ReadPoints" message in the
+  "42 Points" domain, for this wallet, with the exact wording "42 Points: show this wallet's points and Charge
+  balance to the agent that asked. Read-only: nothing is moved or spent. Free, no gas."), and signs it with
+  `baw sign-message`. It is not a transaction: nothing is moved, approved or spent, and no gas is paid. If the
+  Binance App asks to approve the signature, tell the user to approve it there; it waits up to 5 minutes.
+- The site answers only for the wallet that signed. Each run needs a new signature.
+- What it shows: points `total` (`conversion` + `weekly`), points used on Empower, points `available`, the
+  published weeks and the week in progress; the Charge balance and its entries for the last 7 UTC days. Entry
+  kinds: `trade` (earned from trading), `x` (earned from X activity), `grant` (starting grant), `decay` (daily
+  decay), `empower` (spent on an Empower), `adjust` (correction by 42).
+- Points count published weeks only; a week in progress is shown but not counted until 42 publishes it. Never
+  estimate points or Charge yourself, and never promise rewards. For the rules, see **https://docs.42.space**.
+- If the reply says `Degraded`, the figures it names are fallbacks, not real values: tell the user those figures
+  are unavailable right now.
+- On "Points rate limit reached", wait as long as the message says before trying again (up to 10 minutes).
+  `--json` prints the full reply. Testing notes: `docs/points-api-testing.md`.
 
 ## Workflow: buy, sell, claim
 

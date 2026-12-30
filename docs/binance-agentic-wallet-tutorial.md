@@ -328,6 +328,18 @@ bun scripts/baw-42.ts claim <marketAddress>
 > We tested claiming on a **Blitz** round. Regular event-market claims use the same `market.claim` call
 > but haven't been tested with an Agentic Wallet yet.
 
+## Step 10b: Check your 42 Points and Charge (蓄力值)
+
+```bash
+bun scripts/baw-42.ts points          # summary
+bun scripts/baw-42.ts points --json   # the full reply
+```
+
+Your wallet signs one read-only message: no transaction, nothing moved, no gas. The skill checks the message
+first and signs nothing else. If the Binance App asks you to approve the signature, approve it there (it waits up
+to 5 minutes). 42's Points site then answers for that wallet only. Points count published weeks; the week in
+progress is shown but not counted yet. The figures should match your account page on points.42.space.
+
 ---
 
 ## Step 11 (advanced): Blitz / Token Race

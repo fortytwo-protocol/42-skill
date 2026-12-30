@@ -14,6 +14,8 @@ them to the `baw` CLI to preview/execute. Packaged for Binance's security review
 ## Layout
 - `scripts/baw-42.ts`: CLI; network + `baw` process calls only. Pure logic goes in `scripts/lib/baw42-core.ts` so it can be tested.
 - `scripts/integrator.ts`: the only place integrator defaults live.
+- `scripts/lib/points.ts`: `points` (42 Points API client, challenge check, the one message the skill signs). Test plan
+  in `docs/points-api-testing.md`; live runs are logged in `docs/baw-test-run-<date>.md` without wallet addresses.
 - The general 42 toolkit (private-key trading, monitor, EIP-7702) lives in the separate `wenlanbo/wenlanbot` repo. Keep it out of this package.
 
 ## Rules (reviewers depend on these)
@@ -32,6 +34,8 @@ them to the `baw` CLI to preview/execute. Packaged for Binance's security review
 - Every market must pass `Router.isMarketVersion` before a transaction is built for it.
 - No new network destinations, telemetry or file writes without updating `SECURITY.md`.
 - Dependencies are pinned to exact versions; CI actions are pinned to commit SHAs.
+- `points` signs only the pinned ReadPoints message (`READ_POINTS_ACTION` in `scripts/lib/points.ts`). It must equal
+  `BAW_READ_POINTS_ACTION` in the 42 Points app (`lib/account/baw.ts`); change both together. Never sign server-built text.
 - Integrator default: none (zero address, 0 bps), so users pay only 42's protocol fee. The fee is a per-call
   argument, not a contract setting; changing the default changes what users pay.
 - Docs: no promotion of any asset, no personal wallet addresses (Binance skills-hub rules).

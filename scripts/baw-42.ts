@@ -32,6 +32,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { blitzSchedule, blitzTiming, type BlitzTiming, type PriceProbe, blitzWindow, ENTRY_LEAD_SECONDS, selectBlitzRound, SWEEP_SECONDS, Session, parseAuto, parsePicks, selectLegs, type Leg, safeToClaim, type Entry } from "./lib/blitz-auto.ts";
 import { journalLegs, lockWallet } from "./lib/blitz-lock.ts";
 import { autoSendProblem, cmdLimits, fileLimits } from "./lib/limits.ts";
+import { cmdPoints, pointsBase, postJson } from "./lib/points.ts";
 import { bsc } from "viem/chains";
 import { lensV2Abi, marketAbi, routerV2Abi } from "../references/abis.ts";
 import {
@@ -1745,6 +1746,8 @@ Usage:
   bun scripts/baw-42.ts markets [--status live|ended|finalised] [--category <slug>] [--search <text>] [--limit <n>]
                                                                 by volume (default live, 20 results, max 50)
   bun scripts/baw-42.ts positions [wallet]                      open positions and totals
+  bun scripts/baw-42.ts points [--json]                         the connected wallet's 42 Points and Charge (signs one
+                                                                read-only message: no transaction, no gas)
   bun scripts/baw-42.ts market <market>                         outcomes, tokenIds and prices
   bun scripts/baw-42.ts buy <market> <picks> <usdt> [slip%]   quote + baw commands to buy (default slippage ${DEFAULT_SLIPPAGE_PCT}%)
   bun scripts/baw-42.ts sell <market> <tokenIds> [amount|all] [slip%]
@@ -1771,6 +1774,7 @@ Picks without amounts use the per-outcome default. Auto requires --stake for all
 One atomic mint per round. A payout below total cost or an unknown payout counts as a loss.
 
 Environment: BSC_RPC (optional, defaults to https://bsc-dataseed.bnbchain.org)
+             FT_POINTS_API_BASE (optional; https://points.42.space, an https://*.preview42.space site, http://localhost or http://127.0.0.1)
              INTEGRATOR_ADDRESS / INTEGRATOR_FEE_BPS (optional; current ${config})
 Tutorial: docs/binance-agentic-wallet-tutorial.md`);
 }
@@ -1797,6 +1801,10 @@ const commands: Record<string, (argv: string[]) => Promise<void>> = {
   approve: cmdApprove,
   markets: cmdMarkets,
   positions: cmdPositions,
+  points: (args: string[]) => cmdPoints(args, {
+    wallet: bawWallet, baw: (args: string[]) => baw(args), post: postJson, now: () => Date.now(), sleep: async (ms: number) => { await sleep(ms); },
+    print: console.log, note: console.error, base: () => pointsBase(),
+  }),
   market: cmdMarket,
   buy: cmdBuy,
   sell: cmdSell,

@@ -26,6 +26,11 @@ Not in scope: the `baw` CLI and the Agentic Wallet itself (Binance), and the 42.
   code. All signing happens inside the Binance Agentic Wallet, reached only through the official `baw`
   CLI (`@binance/agentic-wallet`).
 - The wallet address is read from `baw wallet address`.
+- The only message the skill signs is `points`' read-only "ReadPoints" message (EIP-712, domain "42 Points",
+  chain 56, no contract), through `baw sign-message preview` / `execute`. `scripts/lib/points.ts` refuses any
+  other type, domain, field list, wallet, nonce or wording, and builds the request handed to `baw` from the
+  checked values, never from the server's text. The signature can only be used to read that wallet's points and
+  Charge once, within 10 minutes; it authorises no transfer or approval.
 - Every transaction goes through `baw contract-call preview` (Binance simulates it and runs its risk
   checks) before `baw contract-call execute`. The Agentic Wallet's own limits (Developer Mode, daily
   limit, in-App confirmation) apply to everything the skill sends.
@@ -34,6 +39,7 @@ Not in scope: the `baw` CLI and the Agentic Wallet itself (Binance), and the 42.
 
 | Command | Sends a transaction? |
 |---|---|
+| `points` | No transaction. Signs one read-only message (see Keys and signing); the Binance App may ask the user to approve it. |
 | `wallet`, `market`, `blitz rounds`, `wait`, `check`, `terms`, `limits` | No (read-only; `terms accept` and `limits set/on/off` only write their files) |
 | `buy`, `sell`, `claim`, `approve` | **No.** It prints the `baw contract-call preview` command(s). The agent must run the preview, show the user the result and get explicit confirmation before running `execute`. |
 | `blitz <picks> <usdt> --quote` | No. Quotes only (no preview, no wait). |
@@ -206,7 +212,8 @@ Every quote prints the fees before any transaction is previewed.
 |---|---|---|
 | `https://rest.ft.42.space/api/v1` (10 s timeout per request) | Market details, outcomes, Blitz rounds, `/markets` (list), `/markets/categories`, `/market-data/positions`, `/market-data/closed-positions` | Market addresses and list filters. Positions queries (including `claim all`) send the wallet address to 42’s API |
 | BSC JSON-RPC (`BSC_RPC`, default `https://bsc-dataseed.bnbchain.org`; must be `https://`, or `http://` only for localhost / 127.0.0.1) | Market state for every quote and claim (`readState`: outcome count, trading window, finalised flag and answer; outcome token names via Multicall3), balances, allowances, Lens quotes, Blitz price clock (Lens quotes at future seconds via `eth_call` block-time overrides), claim payout simulation, buy exit estimates via `eth_simulateV1` (exact approvals, buy and immediate sell in one simulated block, read-only, never signed or broadcast), the latest block time (every 100 ms for about 1 s around each Blitz open), receipts | Wallet and market addresses (public), read-only calls |
-| `baw` CLI (local process) | Wallet address, preview, execute; `baw --version` once per run (refuses versions below 1.13.3) | Calldata, target, wallet address |
+| `https://points.42.space` (or `FT_POINTS_API_BASE`: only `https://*.preview42.space` or `http://localhost` / `http://127.0.0.1`; 15 s timeout, redirects refused), `points` only | `POST /api/agent/points/challenge`, then `POST /api/agent/points` | The wallet address, then the nonce, timestamp and signature of the read-only message. The reply holds only that wallet's points and Charge |
+| `baw` CLI (local process) | Wallet address, preview, execute, `sign-message` for `points`; `baw --version` once per run (refuses versions below 1.13.3) | Calldata, target, wallet address |
 | npm registry via the local `npm view @binance/agentic-wallet version` (`check` only, 5 s timeout) | Says whether Binance has published a newer `baw` | Package name only |
 
 No telemetry, analytics, webhooks or other destinations. The skill reads no files other than its own

@@ -90,6 +90,9 @@ separate minimum per outcome. If one fails, all swaps revert.
 | `baw` CLI, `@binance/agentic-wallet` 1.13.3 (Node 18+) | The Agentic Wallet: preview, sign, broadcast |
 | The `binance-agentic-wallet` skill (for agents) | How to sign in and use `baw` |
 
+`points` shows the connected wallet's 42 Points and Charge. It signs one read-only message (no transaction, no
+gas) that 42's Points site accepts once, for that wallet only.
+
 No root access, no key material, no telemetry. The only files written are `blitz auto`'s lock and journal, the
 Terms acceptance record and the auto-send limits with today's usage, in a per-user 0700 state directory (see
 `SECURITY.md`). The script starts only `baw`, plus `npm view` for `check` and `ps` for `blitz auto` lock checks
